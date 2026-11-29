@@ -61,9 +61,6 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
     setSelectedResource,
     togglePin,
     isResourcePinned,
-    mitigateAnomaly,
-    provisionInstance,
-    deleteInstance,
   } = useCloud();
 
   const {
@@ -74,6 +71,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
     hasConnectedClouds,
     switchActiveProvider,
     linkCloudProvider,
+    refreshCloudAccounts,
   } = useAuth();
 
   const [refreshing, setRefreshing] = useState(false);
@@ -200,21 +198,9 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
     if (res.success) {
       setProviderFilter(target);
       await refreshMetrics(true);
-      setToastMessage(`Provedor ${target} vinculado com sucesso`);
+      setToastMessage(`${target} conectado`);
     }
     return res;
-  };
-
-  const handleProvisionNewNode = async () => {
-    const created = await provisionInstance(activeProvider);
-    if (created) {
-      setToastMessage(`Nova instância ${created.name} provisionada em ${activeProvider}!`);
-    }
-  };
-
-  const handleQuickMitigate = async (resourceId: string) => {
-    const res = await mitigateAnomaly(resourceId);
-    setToastMessage(res.message);
   };
 
   const handleOpenActionSheet = (resource: CloudResource) => {
@@ -246,32 +232,23 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
     }
   };
 
-  // ==========================================================================
-  // ESTADO VAZIO INICIAL: USUÁRIO SEM NENHUMA NUVEM CONECTADA
-  // ==========================================================================
+  // Estado sem nuvens conectadas
   if (!hasConnectedClouds) {
     return (
       <SafeAreaView style={styles.safeArea}>
         <ScrollView contentContainerStyle={styles.noCloudsContainer}>
           <View style={styles.noCloudsHeader}>
             <Text style={styles.welcomeLabel}>
-              Olá, {masterUser?.username || 'usuário'}
+              {masterUser?.username || 'CloudWatch'}
             </Text>
-            <Text style={styles.noCloudsTitle}>Conecte uma nuvem</Text>
-            <Text style={styles.noCloudsSubtitle}>
-              Conecte sua conta real da Oracle Cloud (OCI) via Cloud Shell ou habilite a visualização Multi-Cloud (AWS e GCP).
-            </Text>
+            <Text style={styles.noCloudsTitle}>Conectar nuvem</Text>
           </View>
 
-          {/* Cartão Oracle Cloud Infrastructure (Ativo) */}
           <View style={[styles.providerSetupCard, styles.providerSetupCardOci]}>
             <View style={styles.providerSetupTop}>
-              <CloudLogo provider="OCI" size={34} />
+              <CloudLogo provider="OCI" size={32} />
               <View style={styles.providerSetupTextCol}>
-                <Text style={styles.providerSetupName}>Oracle Cloud Infrastructure (OCI Real)</Text>
-                <Text style={styles.providerSetupDesc}>
-                  Conexão rápida via comando no OCI Cloud Shell (sem digitar OCIDs) ou configuração manual.
-                </Text>
+                <Text style={styles.providerSetupName}>Oracle Cloud (OCI)</Text>
               </View>
             </View>
             <TouchableOpacity
@@ -279,44 +256,36 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
               onPress={navigateToOciOnboarding}
               activeOpacity={0.85}
             >
-              <Text style={styles.ociConnectPrimaryBtnText}>Conectar Oracle Cloud</Text>
+              <Text style={styles.ociConnectPrimaryBtnText}>Conectar</Text>
             </TouchableOpacity>
           </View>
 
-          {/* Cartão Amazon Web Services */}
           <View style={styles.providerSetupCard}>
             <View style={styles.providerSetupTop}>
               <CloudLogo provider="AWS" size={32} />
               <View style={styles.providerSetupTextCol}>
                 <Text style={styles.providerSetupName}>Amazon Web Services (AWS)</Text>
-                <Text style={styles.providerSetupDesc}>
-                  Monitoramento Multi-Cloud de instâncias EC2, RDS e funções Lambda (us-east-1).
-                </Text>
               </View>
               <TouchableOpacity
                 style={styles.soonBadge}
                 onPress={() => handleSelectConnectedCloud('AWS')}
               >
-                <Text style={[styles.soonBadgeText, { color: '#FF9900' }]}>Vincular</Text>
+                <Text style={[styles.soonBadgeText, { color: '#FF9900' }]}>Conectar</Text>
               </TouchableOpacity>
             </View>
           </View>
 
-          {/* Cartão Google Cloud Platform */}
           <View style={styles.providerSetupCard}>
             <View style={styles.providerSetupTop}>
               <CloudLogo provider="GCP" size={32} />
               <View style={styles.providerSetupTextCol}>
-                <Text style={styles.providerSetupName}>Google Cloud Platform (GCP)</Text>
-                <Text style={styles.providerSetupDesc}>
-                  Monitoramento Multi-Cloud de serviços Cloud Run e Compute Engine (southamerica-east1).
-                </Text>
+                <Text style={styles.providerSetupName}>Google Cloud (GCP)</Text>
               </View>
               <TouchableOpacity
                 style={styles.soonBadge}
                 onPress={() => handleSelectConnectedCloud('GCP')}
               >
-                <Text style={[styles.soonBadgeText, { color: '#4285F4' }]}>Vincular</Text>
+                <Text style={[styles.soonBadgeText, { color: '#4285F4' }]}>Conectar</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -327,6 +296,12 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
           provider={quickLinkProvider}
           onClose={() => setQuickLinkProvider(null)}
           onConnect={handleMultiCloudConnectSubmit}
+          onPairedSuccess={async (prov) => {
+            await refreshCloudAccounts();
+            setProviderFilter(prov);
+            await refreshMetrics(true);
+            setToastMessage(`${prov} conectado`);
+          }}
         />
 
         <Toast message={toastMessage} onDismiss={() => setToastMessage(null)} />
@@ -334,25 +309,18 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
     );
   }
 
-  // Diagnóstico executivo derivado exclusivamente dos dados reais
-  let diagnosticMessage =
-    kpis.total === 0
-      ? 'Nenhuma VM encontrada no escopo selecionado'
-      : 'Instancias verificadas nas contas conectadas';
+  let diagnosticMessage = kpis.total === 0 ? '0 VMs' : 'Operacional';
   let diagnosticColor = kpis.total === 0 ? '#9AA0A6' : '#22C55E';
   if (kpis.critical > 0) {
-    diagnosticMessage = 'Atencao: instancia parada ou com utilizacao critica';
+    diagnosticMessage = 'Critico';
     diagnosticColor = '#EF4444';
   } else if (kpis.warning > 0) {
-    diagnosticMessage = 'Utilizacao moderada/alta detectada';
+    diagnosticMessage = 'Atencao';
     diagnosticColor = '#F59E0B';
   }
 
-  const isLiveBadge =
-    telemetrySource === 'LIVE_OCI' ||
-    telemetrySource === 'LIVE_AWS' ||
-    telemetrySource === 'LIVE_GCP';
-  const sourceBadgeLabel = isOfflineCache ? 'CACHE' : isLiveBadge ? 'LIVE' : 'SIMULADO';
+  const isLiveBadge = !isOfflineCache;
+  const sourceBadgeLabel = isOfflineCache ? 'CACHE' : 'LIVE';
 
   return (
     <SafeAreaView style={styles.safeArea}>
@@ -453,7 +421,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
               >
                 <FileReportIcon size={13} color="#93C5FD" />
                 <Text style={styles.pdfBtnText} numberOfLines={1}>
-                  SLA / PDF
+                  PDF
                 </Text>
               </TouchableOpacity>
             </View>
@@ -575,7 +543,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
           </View>
         </View>
 
-        {/* Banner Compacto de Alerta Crítico */}
+        {/* Alerta Critico */}
         {kpis.critical > 0 && orderedResources[0] && (
           <View
             style={[
@@ -587,30 +555,13 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
             ]}
           >
             <Text style={[styles.policyWarningTitle, { color: '#FCA5A5' }]}>
-              Alerta Operacional Crítico
+              Alerta Critico
             </Text>
             <Text style={styles.policyWarningBody}>
-              Anomalia detectada em{' '}
               {orderedResources.find((r) => r.status === 'CRITICAL')?.name ||
                 orderedResources[0].name}
-              . Abra o diagnóstico para inspecionar containers, portas TCP e métricas.
             </Text>
             <View style={{ flexDirection: 'row', gap: 10 }}>
-              {activeProvider !== 'OCI' && (
-                <TouchableOpacity
-                  style={[styles.copyPolicyBtn, { backgroundColor: '#EF4444' }]}
-                  onPress={() =>
-                    handleQuickMitigate(
-                      orderedResources.find((r) => r.status === 'CRITICAL')?.id ||
-                        orderedResources[0].id
-                    )
-                  }
-                >
-                  <Text style={[styles.copyPolicyBtnText, { color: '#FFF' }]}>
-                    Normalizar Instância
-                  </Text>
-                </TouchableOpacity>
-              )}
               <TouchableOpacity
                 style={styles.copyPolicyBtn}
                 onPress={() =>
@@ -620,87 +571,59 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                   )
                 }
               >
-                <Text style={styles.copyPolicyBtnText}>Ver Diagnóstico</Text>
+                <Text style={styles.copyPolicyBtnText}>Inspecionar</Text>
               </TouchableOpacity>
             </View>
           </View>
         )}
 
-        {/* Aviso de Policies IAM caso a conta OCI esteja autenticada mas sem permissão de leitura */}
+        {/* Aviso IAM */}
         {(policyHint || activeAccountConfig?.permissionStatus === 'NO_PERMISSION') && (
           <View style={styles.policyWarningCard}>
-            <Text style={styles.policyWarningTitle}>
-              Conta OCI autenticada, mas sem permissão de leitura (IAM Policy)
-            </Text>
+            <Text style={styles.policyWarningTitle}>Permissao IAM ausente</Text>
             <Text style={styles.policyWarningBody}>
-              {policyHint ||
-                'Adicione as policies de leitura (inspect/read instances, vnic-attachments, vnics, metrics e audit-events) ao grupo do seu usuário no Console da Oracle Cloud.'}
+              Adicione policies de leitura no Console OCI.
             </Text>
             {policyHint ? (
               <TouchableOpacity
                 style={styles.copyPolicyBtn}
                 onPress={() => handleCopyPolicyHint(policyHint)}
               >
-                <Text style={styles.copyPolicyBtnText}>Copiar Policies Necessárias</Text>
+                <Text style={styles.copyPolicyBtnText}>Copiar policies</Text>
               </TouchableOpacity>
             ) : null}
           </View>
         )}
 
-        {/* Lista de Instâncias da Nuvem Selecionada */}
+        {/* Lista de Instancias */}
         <View style={styles.resourceSection}>
           <View style={styles.sectionHeaderRow}>
             <Text style={styles.sectionTitle}>
-              {selectedProvider === 'ALL'
-                ? `INVENTARIO MULTI-CLOUD (${orderedResources.length})`
-                : selectedProvider === 'OCI'
-                  ? `INSTANCIAS COMPUTE (${orderedResources.length})`
-                  : `INSTANCIAS ${selectedProvider} (${orderedResources.length})`}
+              {`INSTANCIAS (${orderedResources.length})`}
             </Text>
-            {selectedProvider !== 'OCI' && selectedProvider !== 'ALL' ? (
-              <TouchableOpacity
-                style={[
-                  styles.pdfBtn,
-                  { borderColor: activePalette.primary, paddingVertical: 4 },
-                ]}
-                onPress={handleProvisionNewNode}
-              >
-                <Text style={[styles.pdfBtnText, { color: activePalette.primary }]}>
-                  + Provisionar
-                </Text>
-              </TouchableOpacity>
-            ) : (
-              <Text style={styles.sectionSub}>
-                {lastUpdated !== '-' ? `Atualizado as ${lastUpdated}` : 'Sincronizando...'}
-              </Text>
-            )}
+            <Text style={styles.sectionSub}>
+              {lastUpdated !== '-' ? lastUpdated : '...'}
+            </Text>
           </View>
 
           {isLoading && orderedResources.length === 0 ? (
             <View style={styles.emptyContainer}>
               <ActivityIndicator size="small" color={activePalette.primary} />
-              <Text style={[styles.emptyText, { marginTop: 12, marginBottom: 0 }]}>
-                Consultando instâncias reais na Oracle Cloud...
-              </Text>
             </View>
           ) : orderedResources.length === 0 ? (
             <View style={styles.emptyContainer}>
               <Text style={styles.emptyTitle}>
-                {syncError
-                  ? 'Não foi possível carregar suas instâncias'
-                  : 'Nenhuma instância Compute encontrada'}
+                {syncError ? 'Erro ao carregar' : 'Nenhuma instancia'}
               </Text>
               <Text style={styles.emptyText}>
-                {syncError
-                  ? syncError
-                  : `Não há VMs visíveis na região ${activeAccountConfig?.region || 'sa-saopaulo-1'} para esta conta.`}
+                {syncError || activeAccountConfig?.region || '-'}
               </Text>
               <TouchableOpacity
                 style={styles.emptyRetryBtn}
                 onPress={() => refreshMetrics(true)}
                 activeOpacity={0.8}
               >
-                <Text style={styles.emptyRetryBtnText}>Tentar novamente</Text>
+                <Text style={styles.emptyRetryBtnText}>Atualizar</Text>
               </TouchableOpacity>
             </View>
           ) : (
@@ -713,11 +636,11 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
               const dotColor = getStatusDotColor(resource.status, resource.lifecycleState);
               const pinned = isResourcePinned(resource.id);
 
-              const shapeLabel = meta.shape || 'VM.Standard.A1.Flex';
+              const shapeLabel = meta.shape || '-';
               const ocpuLabel =
-                typeof meta.ocpuCount === 'number' ? `${meta.ocpuCount} OCPUs` : null;
+                typeof meta.ocpuCount === 'number' ? `${meta.ocpuCount} vCPU` : null;
               const memLabel =
-                typeof meta.memoryInGBs === 'number' ? `${meta.memoryInGBs} GB RAM` : null;
+                typeof meta.memoryInGBs === 'number' ? `${meta.memoryInGBs} GB` : null;
               const specsLine = [shapeLabel, ocpuLabel, memLabel].filter(Boolean).join(' • ');
 
               return (
@@ -727,7 +650,6 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                   onPress={() => handleNavigateToMetrics(resource)}
                   activeOpacity={0.75}
                 >
-                  {/* Linha 1: Status + Logo + Nome + Estado OCI + Menu (...) */}
                   <View style={styles.cardHeaderRow}>
                     <View style={styles.cardHeaderLeft}>
                       <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
@@ -760,22 +682,19 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                     </View>
                   </View>
 
-                  {/* Linha 2: Shape, OCPUs e Memória Real */}
                   <Text style={styles.vmSpecsText} numberOfLines={1}>
                     {specsLine}
                   </Text>
 
-                  {/* Linha 3: IPs Público e Privado + Região */}
                   <View style={styles.vmIpRow}>
                     <Text style={styles.vmIpItem}>
-                      Público: <Text style={styles.vmIpMono}>{meta.publicIp || '—'}</Text>
+                      Publico: <Text style={styles.vmIpMono}>{meta.publicIp || '—'}</Text>
                     </Text>
                     <Text style={styles.vmIpItem}>
                       Privado: <Text style={styles.vmIpMono}>{meta.privateIp || '—'}</Text>
                     </Text>
                   </View>
 
-                  {/* Linha 4: Telemetria de CPU e Memória */}
                   {hasRealCpu ? (
                     <View style={styles.telemetrySection}>
                       <View style={styles.singleProgressBarContainer}>
@@ -796,16 +715,14 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                       </View>
                       {hasRealMem && (
                         <Text style={styles.cardMemSub}>
-                          Memória Alocada: {memPercent!.toFixed(1)}%
+                          RAM: {memPercent!.toFixed(1)}%
                         </Text>
                       )}
                     </View>
                   ) : (
                     <View style={styles.noMetricsBar}>
                       <Text style={styles.noMetricsText}>
-                        {resource.lifecycleState !== 'RUNNING'
-                          ? `Instância ${resource.lifecycleState} — sem coleta ativa`
-                          : 'Toque para inspecionar métricas, portas TCP e logs'}
+                        {resource.lifecycleState}
                       </Text>
                     </View>
                   )}
@@ -816,7 +733,6 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
         </View>
       </ScrollView>
 
-      {/* Menu Rápido de Ações da Instância */}
       <InstanceActionSheet
         visible={isActionSheetVisible}
         instance={selectedInstanceForAction}
@@ -824,7 +740,6 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
         onShowToast={(msg) => setToastMessage(msg)}
         onViewMetrics={(inst) => handleNavigateToMetrics(inst)}
         onOpenTerminal={(inst) => setTerminalInstance(inst)}
-        onDelete={(id) => deleteInstance(id)}
         isPinned={
           selectedInstanceForAction
             ? isResourcePinned(selectedInstanceForAction.id)
@@ -833,19 +748,23 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
         onTogglePin={(id) => togglePin(id)}
       />
 
-      {/* Modal do Terminal SSH Interativo (Modo Bitvise) */}
       <SerialConsoleModal
         visible={Boolean(terminalInstance)}
         resource={terminalInstance}
         onClose={() => setTerminalInstance(null)}
       />
 
-      {/* Modal de Pareamento Multi-Cloud Unificado (AWS / GCP: Real ou Demonstrativo) */}
       <MultiCloudConnectModal
         visible={Boolean(quickLinkProvider)}
         provider={quickLinkProvider}
         onClose={() => setQuickLinkProvider(null)}
         onConnect={handleMultiCloudConnectSubmit}
+        onPairedSuccess={async (prov) => {
+          await refreshCloudAccounts();
+          setProviderFilter(prov);
+          await refreshMetrics(true);
+          setToastMessage(`${prov} conectado`);
+        }}
       />
 
       {toastMessage && (

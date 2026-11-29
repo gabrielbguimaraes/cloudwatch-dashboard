@@ -1,6 +1,6 @@
 /**
- * AdvancedSecurityCard - Gestao de Login Passwordless (Biometria HMAC-SHA256) e 2FA (TOTP RFC 6238)
- * Politica Visual: Material Design 3 Dark sobrio, ZERO emojis.
+ * AdvancedSecurityCard - Gestao de Biometria e 2FA (TOTP sem QR Code)
+ * Politica Visual: Material Design 3 Dark sobrio, minimalista, ZERO emojis.
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
@@ -11,12 +11,12 @@ import {
   StyleSheet,
   Modal,
   TextInput,
-  Image,
   ActivityIndicator,
   NativeModules,
   Share,
   Platform,
   ScrollView,
+  Linking,
 } from 'react-native';
 import { useAuth } from '../context/AuthContext';
 import type { SecurityStatusPayload, TwoFactorSetupPayload } from '../services/api';
@@ -30,6 +30,11 @@ import { NEUTRAL_THEME } from '../theme/tokens';
 
 interface AdvancedSecurityCardProps {
   onShowToast: (msg: string) => void;
+}
+
+function formatBase32Groups(secret: string): string {
+  const clean = String(secret || '').replace(/\s+/g, '').toUpperCase();
+  return clean.match(/.{1,4}/g)?.join(' ') || clean;
 }
 
 export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onShowToast }) => {
@@ -48,15 +53,14 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
   const [isLoading, setIsLoading] = useState(false);
   const [isEnrollingBio, setIsEnrollingBio] = useState(false);
 
-  // Modal de configuracao 2FA (QR Code + Confirmacao + Backup Codes)
   const [isSetupModalOpen, setIsSetupModalOpen] = useState(false);
   const [setupData, setSetupData] = useState<TwoFactorSetupPayload | null>(null);
+  const [copiedKeyFeedback, setCopiedKeyFeedback] = useState(false);
   const [confirmCode, setConfirmCode] = useState('');
   const [isConfirmingSetup, setIsConfirmingSetup] = useState(false);
   const [generatedBackupCodes, setGeneratedBackupCodes] = useState<string[] | null>(null);
   const [setupError, setSetupError] = useState<string | null>(null);
 
-  // Modal para desativar 2FA
   const [isDisableModalOpen, setIsDisableModalOpen] = useState(false);
   const [disableCode, setDisableCode] = useState('');
   const [isDisabling, setIsDisabling] = useState(false);
@@ -78,17 +82,38 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
     loadStatus();
   }, [loadStatus]);
 
-  const copyText = async (text: string, label: string) => {
+  const copyText = async (text: string, toastLabel?: string): Promise<boolean> => {
     try {
       const clipboard = (NativeModules as any)?.Clipboard;
       if (clipboard && typeof clipboard.setString === 'function') {
         clipboard.setString(text);
-        onShowToast(label);
-        return;
+        if (toastLabel) onShowToast(toastLabel);
+        return true;
       }
       await Share.share({ message: text });
+      return true;
     } catch {
-      onShowToast('Nao foi possivel copiar o conteudo.');
+      onShowToast('Nao foi possivel copiar.');
+      return false;
+    }
+  };
+
+  const handleCopyBase32Key = async () => {
+    if (!setupData?.secret) return;
+    const rawSecret = setupData.secret.replace(/\s+/g, '');
+    const ok = await copyText(rawSecret, 'Chave copiada');
+    if (ok) {
+      setCopiedKeyFeedback(true);
+      setTimeout(() => setCopiedKeyFeedback(false), 2500);
+    }
+  };
+
+  const handleOpenAuthenticatorApp = async () => {
+    if (!setupData?.otpauthUrl) return;
+    try {
+      await Linking.openURL(setupData.otpauthUrl);
+    } catch {
+      onShowToast('Copie a chave e adicione no autenticador');
     }
   };
 
@@ -97,10 +122,10 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
     try {
       const res = await enrollPasswordlessBiometrics();
       if (res.success) {
-        onShowToast('Login sem senha (biometria HMAC-SHA256) ativado neste aparelho');
+        onShowToast('Biometria ativada neste aparelho');
         await loadStatus();
       } else {
-        onShowToast(res.error || 'Nao foi possivel ativar o login sem senha.');
+        onShowToast(res.error || 'Falha ao ativar biometria.');
       }
     } finally {
       setIsEnrollingBio(false);
@@ -110,7 +135,7 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
   const handleRevokeDevice = async (deviceId: string) => {
     const res = await revokePasswordlessBiometrics(deviceId);
     if (res.success) {
-      onShowToast('Dispositivo biometrico revogado');
+      onShowToast('Dispositivo revogado');
       await loadStatus();
     } else {
       onShowToast(res.error || 'Falha ao revogar dispositivo.');
@@ -120,6 +145,7 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
   const handleOpenTwoFactorSetup = async () => {
     setSetupError(null);
     setConfirmCode('');
+    setCopiedKeyFeedback(false);
     setGeneratedBackupCodes(null);
     setSetupData(null);
     setIsSetupModalOpen(true);
@@ -128,14 +154,14 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
     if (res.success && res.data) {
       setSetupData(res.data);
     } else {
-      setSetupError(res.error || 'Falha ao gerar segredo TOTP.');
+      setSetupError(res.error || 'Falha ao gerar chave 2FA.');
     }
   };
 
   const handleConfirmTwoFactorSetup = async () => {
     setSetupError(null);
     if (confirmCode.trim().length < 6) {
-      setSetupError('Digite o codigo de 6 digitos exibido no seu aplicativo autenticador.');
+      setSetupError('Digite o codigo de 6 digitos.');
       return;
     }
 
@@ -146,16 +172,16 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
     if (res.success && res.backupCodes) {
       setGeneratedBackupCodes(res.backupCodes);
       await loadStatus();
-      onShowToast('2FA (TOTP) ativado com sucesso');
+      onShowToast('2FA ativado');
     } else {
-      setSetupError(res.error || 'Codigo TOTP invalido. Tente novamente.');
+      setSetupError(res.error || 'Codigo invalido.');
     }
   };
 
   const handleConfirmDisableTwoFactor = async () => {
     setDisableError(null);
     if (disableCode.trim().length < 6) {
-      setDisableError('Informe o codigo TOTP atual ou um codigo de recuperacao.');
+      setDisableError('Informe o codigo de 6 digitos ou recuperacao.');
       return;
     }
 
@@ -167,9 +193,9 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
       setIsDisableModalOpen(false);
       setDisableCode('');
       await loadStatus();
-      onShowToast('2FA desativado nesta conta');
+      onShowToast('2FA desativado');
     } else {
-      setDisableError(res.error || 'Codigo invalido para desativar 2FA.');
+      setDisableError(res.error || 'Codigo invalido.');
     }
   };
 
@@ -181,7 +207,7 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
       <View style={styles.cardHeaderRow}>
         <View style={styles.cardTitleGroup}>
           <GovernanceIcon size={15} color="#93C5FD" focused />
-          <Text style={styles.sectionTag}>SEGURANCA AVANCADA (PASSWORDLESS & 2FA)</Text>
+          <Text style={styles.sectionTag}>SEGURANCA</Text>
         </View>
         <TouchableOpacity style={styles.refreshChip} onPress={loadStatus} disabled={isLoading}>
           {isLoading ? (
@@ -192,14 +218,11 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
         </TouchableOpacity>
       </View>
 
-      {/* BLOCO 1: LOGIN PASSWORDLESS (BIOMETRIA + HMAC-SHA256) */}
+      {/* BLOCO 1: BIOMETRIA */}
       <View style={styles.featureBlock}>
         <View style={styles.featureHeaderRow}>
           <View style={{ flex: 1 }}>
-            <Text style={styles.featureTitle}>Login Passwordless (Biometria)</Text>
-            <Text style={styles.featureDesc}>
-              Challenge-Response criptografico HMAC-SHA256 selado no Android Keystore.
-            </Text>
+            <Text style={styles.featureTitle}>Biometria</Text>
           </View>
           <View
             style={[
@@ -227,10 +250,7 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
                   <View style={{ flex: 1 }}>
                     <Text style={styles.deviceName} numberOfLines={1}>
                       {dev.deviceName}
-                      {isCurrent ? ' (Este aparelho)' : ''}
-                    </Text>
-                    <Text style={styles.deviceIdMono} numberOfLines={1}>
-                      ID: {dev.deviceId}
+                      {isCurrent ? ' (Atual)' : ''}
                     </Text>
                   </View>
                   <TouchableOpacity
@@ -257,9 +277,7 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
             <>
               <FingerprintIcon size={15} color="#FFFFFF" />
               <Text style={styles.primaryActionText}>
-                {hasPasswordlessDevice
-                  ? 'Atualizar Chave Biometrica deste Aparelho'
-                  : 'Ativar Login sem Senha neste Aparelho'}
+                {hasPasswordlessDevice ? 'Atualizar biometria' : 'Ativar biometria'}
               </Text>
             </>
           )}
@@ -268,17 +286,14 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
 
       <View style={styles.divider} />
 
-      {/* BLOCO 2: AUTENTICACAO DE 2 FATORES (2FA - TOTP RFC 6238) */}
+      {/* BLOCO 2: 2FA */}
       <View style={styles.featureBlock}>
         <View style={styles.featureHeaderRow}>
           <View style={{ flex: 1 }}>
-            <Text style={styles.featureTitle}>Autenticacao em 2 Fatores (2FA TOTP)</Text>
-            <Text style={styles.featureDesc}>
-              Compativel com Google Authenticator, Authy e Microsoft Authenticator.
-            </Text>
+            <Text style={styles.featureTitle}>2FA (Autenticador)</Text>
             {totpActive && (
               <Text style={styles.backupCountMeta}>
-                Codigos de recuperacao restantes: {status?.backupCodesRemaining ?? 0}
+                {status?.backupCodesRemaining ?? 0} codigos de recuperacao
               </Text>
             )}
           </View>
@@ -294,7 +309,7 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
                 { color: totpActive ? '#86EFAC' : '#94A3B8' },
               ]}
             >
-              {totpActive ? 'ATIVADO' : 'INATIVO'}
+              {totpActive ? 'ATIVO' : 'INATIVO'}
             </Text>
           </View>
         </View>
@@ -309,7 +324,7 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
             }}
             activeOpacity={0.8}
           >
-            <Text style={styles.dangerOutlineText}>Desativar 2FA (TOTP)</Text>
+            <Text style={styles.dangerOutlineText}>Desativar 2FA</Text>
           </TouchableOpacity>
         ) : (
           <TouchableOpacity
@@ -318,12 +333,12 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
             activeOpacity={0.85}
           >
             <GovernanceIcon size={15} color="#93C5FD" />
-            <Text style={styles.secondaryActionText}>Configurar 2FA (Authenticator)</Text>
+            <Text style={styles.secondaryActionText}>Ativar 2FA</Text>
           </TouchableOpacity>
         )}
       </View>
 
-      {/* MODAL: CONFIGURACAO 2FA (QR CODE + BASE32 + BACKUP CODES) */}
+      {/* MODAL: CONFIGURAR 2FA SEM QR CODE */}
       <Modal
         visible={isSetupModalOpen}
         transparent
@@ -334,18 +349,11 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
           <View style={styles.modalCard}>
             <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
               <Text style={styles.modalTitle}>
-                {generatedBackupCodes
-                  ? 'Codigos de Recuperacao (Uso Unico)'
-                  : 'Configurar 2FA (TOTP RFC 6238)'}
+                {generatedBackupCodes ? 'Codigos de recuperacao' : 'Ativar 2FA'}
               </Text>
 
               {generatedBackupCodes ? (
                 <View>
-                  <Text style={styles.modalDesc}>
-                    Guarde estes 6 codigos em local seguro. Eles permitem acessar sua conta caso
-                    voce perca o aplicativo autenticador e sao exibidos apenas uma vez.
-                  </Text>
-
                   <View style={styles.backupGrid}>
                     {generatedBackupCodes.map((code) => (
                       <View key={code} style={styles.backupCodeBox}>
@@ -359,69 +367,63 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
                   <TouchableOpacity
                     style={styles.copySecretBtn}
                     onPress={() =>
-                      copyText(
-                        generatedBackupCodes.join('\n'),
-                        'Codigos de recuperacao copiados!'
-                      )
+                      copyText(generatedBackupCodes.join('\n'), 'Codigos copiados')
                     }
                   >
                     <CopyIcon size={14} color="#E2E8F0" />
-                    <Text style={styles.copySecretText}>Copiar Todos os Codigos</Text>
+                    <Text style={styles.copySecretText}>Copiar codigos</Text>
                   </TouchableOpacity>
 
                   <TouchableOpacity
-                    style={[styles.primaryActionBtn, { marginTop: 10 }]}
+                    style={[styles.primaryActionBtn, { marginTop: 12 }]}
                     onPress={() => {
                       setIsSetupModalOpen(false);
                       setGeneratedBackupCodes(null);
                     }}
                   >
-                    <Text style={styles.primaryActionText}>Concluir Configuracao</Text>
+                    <Text style={styles.primaryActionText}>Concluir</Text>
                   </TouchableOpacity>
                 </View>
               ) : (
                 <View>
-                  <Text style={styles.modalDesc}>
-                    Escaneie o QR Code abaixo no Google Authenticator, Authy ou Microsoft
-                    Authenticator, ou copie a chave Base32 manualmente.
-                  </Text>
-
                   {!setupData && !setupError ? (
                     <View style={styles.loadingQrBox}>
                       <ActivityIndicator size="small" color="#93C5FD" />
-                      <Text style={styles.loadingQrText}>Gerando chave TOTP segura...</Text>
-                    </View>
-                  ) : null}
-
-                  {setupData?.qrCodeDataUrl ? (
-                    <View style={styles.qrFrame}>
-                      <Image
-                        source={{ uri: setupData.qrCodeDataUrl }}
-                        style={styles.qrImage}
-                        resizeMode="contain"
-                      />
                     </View>
                   ) : null}
 
                   {setupData?.secret ? (
                     <View style={styles.secretBox}>
-                      <Text style={styles.secretLabel}>CHAVE MANUAL (BASE32)</Text>
                       <Text selectable style={styles.secretValueMono}>
-                        {setupData.secret}
+                        {formatBase32Groups(setupData.secret)}
                       </Text>
-                      <TouchableOpacity
-                        style={styles.copySecretBtn}
-                        onPress={() =>
-                          copyText(setupData.secret, 'Chave secreta Base32 copiada!')
-                        }
-                      >
-                        <CopyIcon size={13} color="#E2E8F0" />
-                        <Text style={styles.copySecretText}>Copiar Chave</Text>
-                      </TouchableOpacity>
+
+                      <View style={styles.secretActionsCol}>
+                        <TouchableOpacity
+                          style={styles.primaryCopyBtn}
+                          onPress={handleCopyBase32Key}
+                          activeOpacity={0.85}
+                        >
+                          <CopyIcon size={14} color="#FFFFFF" />
+                          <Text style={styles.primaryCopyText}>
+                            {copiedKeyFeedback ? 'Copiado' : 'Copiar chave'}
+                          </Text>
+                        </TouchableOpacity>
+
+                        {setupData.otpauthUrl ? (
+                          <TouchableOpacity
+                            style={styles.copySecretBtn}
+                            onPress={handleOpenAuthenticatorApp}
+                            activeOpacity={0.8}
+                          >
+                            <Text style={styles.copySecretText}>Abrir no autenticador</Text>
+                          </TouchableOpacity>
+                        ) : null}
+                      </View>
                     </View>
                   ) : null}
 
-                  <Text style={styles.inputLabel}>CONFIRMAR CODIGO DE 6 DIGITOS</Text>
+                  <Text style={styles.inputLabel}>CODIGO DO AUTENTICADOR</Text>
                   <TextInput
                     style={styles.codeInput}
                     value={confirmCode}
@@ -449,7 +451,7 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
                       {isConfirmingSetup ? (
                         <ActivityIndicator size="small" color="#FFFFFF" />
                       ) : (
-                        <Text style={styles.modalConfirmText}>Confirmar e Ativar</Text>
+                        <Text style={styles.modalConfirmText}>Ativar</Text>
                       )}
                     </TouchableOpacity>
                   </View>
@@ -469,17 +471,12 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
       >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>Desativar 2FA (TOTP)</Text>
-            <Text style={styles.modalDesc}>
-              Para confirmar a remocao da autenticacao em dois fatores, informe o codigo de 6
-              digitos atual do seu autenticador ou um codigo de recuperacao valido.
-            </Text>
-
+            <Text style={styles.modalTitle}>Desativar 2FA</Text>
             <TextInput
-              style={styles.codeInput}
+              style={[styles.codeInput, { marginTop: 12 }]}
               value={disableCode}
               onChangeText={setDisableCode}
-              placeholder="000000 ou XXXX-XXXX"
+              placeholder="000000"
               placeholderTextColor="#64748B"
               autoCapitalize="characters"
               maxLength={12}
@@ -502,7 +499,7 @@ export const AdvancedSecurityCard: React.FC<AdvancedSecurityCardProps> = ({ onSh
                 {isDisabling ? (
                   <ActivityIndicator size="small" color="#FFFFFF" />
                 ) : (
-                  <Text style={styles.modalConfirmText}>Desativar 2FA</Text>
+                  <Text style={styles.modalConfirmText}>Desativar</Text>
                 )}
               </TouchableOpacity>
             </View>
@@ -519,14 +516,14 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     borderWidth: 1,
     borderColor: NEUTRAL_THEME.borderDefault,
-    padding: 16,
+    padding: 18,
     marginBottom: 16,
   },
   cardHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 12,
+    marginBottom: 14,
   },
   cardTitleGroup: {
     flexDirection: 'row',
@@ -553,26 +550,20 @@ const styles = StyleSheet.create({
   },
   featureHeaderRow: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     justifyContent: 'space-between',
     gap: 10,
   },
   featureTitle: {
     color: '#F1F5F9',
-    fontSize: 13.5,
+    fontSize: 14,
     fontWeight: '700',
-  },
-  featureDesc: {
-    color: '#94A3B8',
-    fontSize: 11.5,
-    lineHeight: 16,
-    marginTop: 2,
   },
   backupCountMeta: {
     color: '#93C5FD',
     fontSize: 11,
     fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-    marginTop: 4,
+    marginTop: 3,
   },
   statusPill: {
     paddingHorizontal: 8,
@@ -610,13 +601,7 @@ const styles = StyleSheet.create({
   deviceName: {
     color: '#E2E8F0',
     fontSize: 12,
-    fontWeight: '700',
-  },
-  deviceIdMono: {
-    color: '#64748B',
-    fontSize: 10,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-    marginTop: 2,
+    fontWeight: '600',
   },
   revokeChipBtn: {
     backgroundColor: '#2A1618',
@@ -643,7 +628,7 @@ const styles = StyleSheet.create({
   },
   primaryActionText: {
     color: '#FFFFFF',
-    fontSize: 12,
+    fontSize: 12.5,
     fontWeight: '700',
   },
   secondaryActionBtn: {
@@ -660,7 +645,7 @@ const styles = StyleSheet.create({
   },
   secondaryActionText: {
     color: '#BFDBFE',
-    fontSize: 12,
+    fontSize: 12.5,
     fontWeight: '700',
   },
   dangerOutlineBtn: {
@@ -673,13 +658,13 @@ const styles = StyleSheet.create({
   },
   dangerOutlineText: {
     color: '#FCA5A5',
-    fontSize: 12,
+    fontSize: 12.5,
     fontWeight: '700',
   },
   divider: {
     height: 1,
     backgroundColor: NEUTRAL_THEME.borderDefault,
-    marginVertical: 14,
+    marginVertical: 16,
   },
   modalBackdrop: {
     flex: 1,
@@ -697,57 +682,47 @@ const styles = StyleSheet.create({
   },
   modalTitle: {
     color: '#F1F5F9',
-    fontSize: 16,
+    fontSize: 17,
     fontWeight: '700',
-    marginBottom: 6,
-  },
-  modalDesc: {
-    color: '#94A3B8',
-    fontSize: 12,
-    lineHeight: 18,
     marginBottom: 14,
   },
   loadingQrBox: {
-    paddingVertical: 24,
+    paddingVertical: 20,
     alignItems: 'center',
-    gap: 8,
-  },
-  loadingQrText: {
-    color: '#94A3B8',
-    fontSize: 12,
-  },
-  qrFrame: {
-    alignSelf: 'center',
-    backgroundColor: '#FFFFFF',
-    padding: 12,
-    borderRadius: 12,
-    marginBottom: 14,
-  },
-  qrImage: {
-    width: 196,
-    height: 196,
   },
   secretBox: {
     backgroundColor: '#0F131A',
     borderWidth: 1,
     borderColor: '#28303E',
     borderRadius: 10,
-    padding: 12,
-    marginBottom: 14,
-  },
-  secretLabel: {
-    color: '#64748B',
-    fontSize: 9.5,
-    fontWeight: '800',
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-    marginBottom: 4,
+    padding: 14,
+    marginBottom: 16,
   },
   secretValueMono: {
     color: '#93C5FD',
-    fontSize: 13,
-    fontWeight: '700',
+    fontSize: 14,
+    fontWeight: '800',
     fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-    marginBottom: 10,
+    textAlign: 'center',
+    letterSpacing: 1,
+    marginBottom: 14,
+  },
+  secretActionsCol: {
+    gap: 8,
+  },
+  primaryCopyBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#1D4ED8',
+    borderRadius: 8,
+    paddingVertical: 10,
+  },
+  primaryCopyText: {
+    color: '#FFFFFF',
+    fontSize: 12.5,
+    fontWeight: '700',
   },
   copySecretBtn: {
     flexDirection: 'row',
@@ -758,7 +733,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#334155',
     borderRadius: 8,
-    paddingVertical: 8,
+    paddingVertical: 9,
   },
   copySecretText: {
     color: '#E2E8F0',
@@ -778,19 +753,18 @@ const styles = StyleSheet.create({
     borderColor: '#2E3748',
     borderRadius: 9,
     color: '#F1F5F9',
-    fontSize: 17,
+    fontSize: 18,
     fontWeight: '800',
-    letterSpacing: 3,
+    letterSpacing: 4,
     textAlign: 'center',
     paddingVertical: 11,
     fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-    marginBottom: 10,
+    marginBottom: 12,
   },
   errorText: {
     color: '#FCA5A5',
     fontSize: 12,
     marginBottom: 10,
-    lineHeight: 17,
   },
   backupGrid: {
     flexDirection: 'row',

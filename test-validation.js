@@ -238,8 +238,8 @@ const normalEval = evalRootCause(24, false);
 console.log(`  ✓ Avaliação pós-mitigação (CPU 24% + Sem Erros): Anomalia = ${normalEval.isAnomaly ? 'FALHA' : 'NORMAL'} | Causa: "${normalEval.cause}"`);
 if (normalEval.isAnomaly) throw new Error('Falha ao validar normalidade pós-mitigação!');
 
-// 9. Sprint 3 — Validação de Credenciais Multi-Cloud (AWS US14 & GCP US15), CSV (US18) e Zero-Emoji na UI
-console.log('\n9. Validando Requisitos da Sprint 3 (AWS, GCP, Exportação CSV e Política Zero-Emoji):');
+// 9. Sprint 3 — Validação Estrita AWS/GCP (Sem Demo), Exportação PDF-Only e Zero-Emoji na UI
+console.log('\n9. Validando Requisitos Finais da Sprint 3 (AWS/GCP Reais, PDF-Only e Política Zero-Emoji):');
 const { validateAwsInput } = require('./cloudwatch-bff/awsService');
 const { validateGcpInput } = require('./cloudwatch-bff/gcpService');
 
@@ -255,54 +255,30 @@ const invalidAws = validateAwsInput({
   region: 'sa-east-1',
 });
 if (invalidAws.ok) throw new Error('Credencial AWS inválida não foi bloqueada');
-console.log('  ✓ Validação AWS (Access Key AKIA/ASIA + Secret + Região) aprovada');
+const demoAwsBlocked = validateAwsInput({ mode: 'DEMO', region: 'us-east-1' });
+if (demoAwsBlocked.ok) throw new Error('Modo DEMO da AWS deve ser bloqueado');
+console.log('  ✓ Validação estrita AWS (Access Key AKIA/ASIA + Secret + Região, zero DEMO) aprovada');
 
-const demoGcp = validateGcpInput({
+const demoGcpBlocked = validateGcpInput({
   projectId: 'cloudwatch-gcp-prd',
   zone: 'southamerica-east1-b',
   mode: 'DEMO',
 });
-if (!demoGcp.ok || demoGcp.mode !== 'DEMO') throw new Error('Falha ao validar modo DEMO do GCP');
+if (demoGcpBlocked.ok) throw new Error('Modo DEMO do GCP deve ser bloqueado');
 const invalidGcp = validateGcpInput({
   projectId: 'cloudwatch-gcp-prd',
   zone: 'southamerica-east1-b',
   serviceAccountJson: '{"invalido": true}',
 });
 if (invalidGcp.ok) throw new Error('JSON de Service Account sem client_email/private_key não foi bloqueado');
-console.log('  ✓ Validação GCP (Project ID + Zona + OAuth2 Service Account JSON) aprovada');
+console.log('  ✓ Validação estrita GCP (OAuth2 Service Account JSON real, zero DEMO) aprovada');
 
-// Validação da geração do CSV UTF-8 de Auditoria (US18)
-const sampleCsvHeader = 'timestamp,provider,instance_name,instance_id,action,status,trace_id,details';
-const buildSampleCsv = (rows) => {
-  const esc = (v) => {
-    const s = String(v ?? '').replace(/\r?\n/g, ' ').trim();
-    return s.includes(',') || s.includes('"') ? `"${s.replace(/"/g, '""')}"` : s;
-  };
-  return [
-    sampleCsvHeader,
-    ...rows.map((r) =>
-      [r.timestamp, r.provider, r.instanceName, r.instanceId, r.action, r.status, r.traceId, r.details]
-        .map(esc)
-        .join(',')
-    ),
-  ].join('\n');
-};
-const csvOut = buildSampleCsv([
-  {
-    timestamp: '2026-11-29T17:00:00.000Z',
-    provider: 'OCI',
-    instanceName: 'vnic-sidebrain-prd',
-    instanceId: 'ocid1.instance.oc1.sa-saopaulo-1.live',
-    action: 'REBOOT',
-    status: 'SUCCESS',
-    traceId: 'trace-uuid-1234',
-    details: 'Soft reset validado com biometria, sem falhas',
-  },
-]);
-if (!csvOut.startsWith(sampleCsvHeader) || !csvOut.includes('"Soft reset validado com biometria, sem falhas"')) {
-  throw new Error('Conteúdo CSV UTF-8 inválido ou sem escape de vírgulas');
+const pdfServiceCode = fs.readFileSync(path.join(__dirname, 'src', 'services', 'pdfService.ts'), 'utf8');
+const auditScreenCode = fs.readFileSync(path.join(__dirname, 'src', 'screens', 'AuditReportsScreen.tsx'), 'utf8');
+if (/exportAuditLogsCsvAsync|buildAuditLogsCsvContent|\bCSV\b/i.test(pdfServiceCode) || /\bCSV\b/i.test(auditScreenCode)) {
+  throw new Error('Referencia residual a exportacao CSV encontrada em pdfService.ts ou AuditReportsScreen.tsx');
 }
-console.log('  ✓ Geração de CSV UTF-8 com cabeçalho padronizado e escape RFC 4180 aprovada');
+console.log('  ✓ Exportação consolidada exclusiva em PDF verificada (zero CSV)');
 
 // Validação da Política Visual Estrita: ZERO emojis nos componentes e telas do App Mobile
 const emojiScanRegex = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu;
@@ -350,6 +326,9 @@ hmacTestVectors.forEach((vec, idx) => {
 console.log('  ✓ Cliente HMAC-SHA256 puro (TypeScript/Hermes) 100% idêntico ao OpenSSL/Node crypto');
 
 const totpSvc = require('./cloudwatch-bff/totpService');
+if (typeof totpSvc.generateQrCodeDataUrl !== 'undefined') {
+  throw new Error('totpService nao deve mais exportar generateQrCodeDataUrl');
+}
 const sampleSecret = totpSvc.generateTotpSecret();
 const nowMs = Date.now();
 const codeNow = totpSvc.generateCurrentTotpCode(sampleSecret, nowMs);
@@ -357,7 +336,7 @@ const codePrev = totpSvc.generateCurrentTotpCode(sampleSecret, nowMs - 30000);
 if (!totpSvc.verifyTotpCode(sampleSecret, codeNow, 1, nowMs) || !totpSvc.verifyTotpCode(sampleSecret, codePrev, 1, nowMs)) {
   throw new Error('Falha na verificação TOTP RFC 6238 com janela de tolerância [-1, 0, +1]');
 }
-console.log('  ✓ TOTP RFC 6238 (Base32 RFC 4648 + janela de drift +/- 30s) aprovado');
+console.log('  ✓ TOTP RFC 6238 (Base32 RFC 4648 sem QR Code + janela +/- 30s) aprovado');
 
 const samplePasswordlessPayload = `cw-a1b2c3d4e5f6|${crypto.randomBytes(32).toString('hex')}`;
 const pwPayloadBytes = Buffer.byteLength(samplePasswordlessPayload, 'utf8');

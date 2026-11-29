@@ -137,7 +137,8 @@ export function parseOciConfigBlock(rawText: string): {
 // 1. ETAPA POS-CADASTRO: "CONECTE SUA NUVEM" (COM "PULAR POR ENQUANTO")
 // ============================================================================
 export const ConnectCloudsIntroScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
-  const { masterUser, cloudAccounts, linkCloudProvider, clearJustRegistered } = useAuth();
+  const { masterUser, cloudAccounts, linkCloudProvider, refreshCloudAccounts, clearJustRegistered } = useAuth();
+  const { refreshMetrics } = useCloud();
   const [introConnectProvider, setIntroConnectProvider] = useState<'AWS' | 'GCP' | null>(null);
   const isOciConnected = Boolean(cloudAccounts.OCI?.isConfigured);
   const isAwsConnected = Boolean(cloudAccounts.AWS?.isConfigured);
@@ -157,12 +158,8 @@ export const ConnectCloudsIntroScreen: React.FC<{ navigation: any }> = ({ naviga
     <SafeAreaView style={styles.safeArea}>
       <ScrollView contentContainerStyle={styles.container}>
         <View style={styles.introHeader}>
-          <Text style={styles.kickerBadge}>CONTA CRIADA COM SUCESSO</Text>
-          <Text style={styles.screenTitle}>Conecte sua nuvem</Text>
-          <Text style={styles.screenSubtitle}>
-            Olá, {masterUser?.username || 'usuário'}! Conecte sua conta real da Oracle Cloud (OCI)
-            ou habilite os provedores Multi-Cloud (AWS e GCP).
-          </Text>
+          <Text style={styles.kickerBadge}>{masterUser?.username || 'CLOUDWATCH'}</Text>
+          <Text style={styles.screenTitle}>Conectar nuvem</Text>
         </View>
 
         {/* Card Oracle Cloud (OCI) */}
@@ -171,10 +168,7 @@ export const ConnectCloudsIntroScreen: React.FC<{ navigation: any }> = ({ naviga
             <View style={styles.providerTitleRow}>
               <CloudLogo provider="OCI" size={26} />
               <View style={{ flex: 1 }}>
-                <Text style={styles.providerName}>Oracle Cloud Infrastructure (Real)</Text>
-                <Text style={styles.providerDesc}>
-                  Conexão rápida pelo Cloud Shell sem digitar OCIDs (somente leitura via OCI SDK).
-                </Text>
+                <Text style={styles.providerName}>Oracle Cloud (OCI)</Text>
               </View>
             </View>
           </View>
@@ -191,7 +185,7 @@ export const ConnectCloudsIntroScreen: React.FC<{ navigation: any }> = ({ naviga
               onPress={() => navigation.navigate('OciOnboarding')}
               activeOpacity={0.85}
             >
-              <Text style={styles.ociConnectBtnText}>Conectar Oracle Cloud</Text>
+              <Text style={styles.ociConnectBtnText}>Conectar</Text>
             </TouchableOpacity>
           )}
         </View>
@@ -202,20 +196,17 @@ export const ConnectCloudsIntroScreen: React.FC<{ navigation: any }> = ({ naviga
             <CloudLogo provider="AWS" size={26} />
             <View style={{ flex: 1 }}>
               <Text style={styles.providerName}>Amazon Web Services (AWS)</Text>
-              <Text style={styles.providerDesc}>
-                Telemetria Multi-Cloud (EC2, RDS e Lambda em us-east-1).
-              </Text>
             </View>
             {isAwsConnected ? (
               <View style={styles.connectedTag}>
-                <Text style={styles.connectedTagText}>ATIVA</Text>
+                <Text style={styles.connectedTagText}>CONECTADA</Text>
               </View>
             ) : (
               <TouchableOpacity
                 style={styles.soonBadge}
                 onPress={() => handleQuickConnectSimProvider('AWS')}
               >
-                <Text style={[styles.soonBadgeText, { color: '#FF9900' }]}>Vincular</Text>
+                <Text style={[styles.soonBadgeText, { color: '#FF9900' }]}>Conectar</Text>
               </TouchableOpacity>
             )}
           </View>
@@ -226,21 +217,18 @@ export const ConnectCloudsIntroScreen: React.FC<{ navigation: any }> = ({ naviga
           <View style={styles.providerTitleRow}>
             <CloudLogo provider="GCP" size={26} />
             <View style={{ flex: 1 }}>
-              <Text style={styles.providerName}>Google Cloud Platform (GCP)</Text>
-              <Text style={styles.providerDesc}>
-                Telemetria Multi-Cloud (Cloud Run e Compute Engine em southamerica-east1).
-              </Text>
+              <Text style={styles.providerName}>Google Cloud (GCP)</Text>
             </View>
             {isGcpConnected ? (
               <View style={styles.connectedTag}>
-                <Text style={styles.connectedTagText}>ATIVA</Text>
+                <Text style={styles.connectedTagText}>CONECTADA</Text>
               </View>
             ) : (
               <TouchableOpacity
                 style={styles.soonBadge}
                 onPress={() => handleQuickConnectSimProvider('GCP')}
               >
-                <Text style={[styles.soonBadgeText, { color: '#4285F4' }]}>Vincular</Text>
+                <Text style={[styles.soonBadgeText, { color: '#4285F4' }]}>Conectar</Text>
               </TouchableOpacity>
             )}
           </View>
@@ -252,7 +240,7 @@ export const ConnectCloudsIntroScreen: React.FC<{ navigation: any }> = ({ naviga
           activeOpacity={0.8}
         >
           <Text style={hasAnyConnected ? styles.primaryProceedBtnText : styles.skipBtnText}>
-            {hasAnyConnected ? 'Ir para o Painel' : 'Pular por enquanto'}
+            {hasAnyConnected ? 'Continuar' : 'Pular'}
           </Text>
         </TouchableOpacity>
       </ScrollView>
@@ -262,6 +250,10 @@ export const ConnectCloudsIntroScreen: React.FC<{ navigation: any }> = ({ naviga
         provider={introConnectProvider}
         onClose={() => setIntroConnectProvider(null)}
         onConnect={(prov, creds, bio) => linkCloudProvider(prov, creds, bio)}
+        onPairedSuccess={async () => {
+          await refreshCloudAccounts();
+          await refreshMetrics(true);
+        }}
       />
     </SafeAreaView>
   );
@@ -613,19 +605,12 @@ export const OciOnboardingScreen: React.FC<{ navigation: any }> = ({ navigation 
         </View>
 
         <Text style={styles.screenTitle}>Conectar Oracle Cloud</Text>
-        <Text style={styles.screenSubtitle}>
-          Siga os passos abaixo para vincular sua conta OCI em menos de 1 minuto pelo Cloud Shell,
-          sem precisar copiar ou digitar OCIDs no celular.
-        </Text>
 
         {/* Atalho exclusivo caso /api/oci/status indique OWNER_USERNAME */}
         {isOwnerUser && (
           <View style={styles.ownerDemoBox}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.ownerDemoTitle}>Administrador do Servidor Detectado</Text>
-              <Text style={styles.ownerDemoDesc}>
-                Você pode conectar instantaneamente usando o Instance Principal da própria VM da OCI.
-              </Text>
+              <Text style={styles.ownerDemoTitle}>Servidor OCI local</Text>
             </View>
             <TouchableOpacity
               style={styles.ownerDemoBtn}
@@ -635,7 +620,7 @@ export const OciOnboardingScreen: React.FC<{ navigation: any }> = ({ navigation 
               {isActivatingDemo ? (
                 <ActivityIndicator size="small" color="#FFFFFF" />
               ) : (
-                <Text style={styles.ownerDemoBtnText}>Usar a conta da VM (demo)</Text>
+                <Text style={styles.ownerDemoBtnText}>Usar conta da VM</Text>
               )}
             </TouchableOpacity>
           </View>
@@ -647,7 +632,7 @@ export const OciOnboardingScreen: React.FC<{ navigation: any }> = ({ navigation 
             <View style={styles.stepBadge}>
               <Text style={styles.stepBadgeText}>1</Text>
             </View>
-            <Text style={styles.stepTitle}>Gere seu comando de uso único</Text>
+            <Text style={styles.stepTitle}>Gerar comando</Text>
           </View>
 
           {!pairingSession ? (
@@ -660,7 +645,7 @@ export const OciOnboardingScreen: React.FC<{ navigation: any }> = ({ navigation 
               {isGeneratingCommand ? (
                 <ActivityIndicator size="small" color="#FFFFFF" />
               ) : (
-                <Text style={styles.generateBtnText}>Gerar comando de conexão</Text>
+                <Text style={styles.generateBtnText}>Gerar comando</Text>
               )}
             </TouchableOpacity>
           ) : (
@@ -854,16 +839,14 @@ export const OciOnboardingScreen: React.FC<{ navigation: any }> = ({ navigation 
           </View>
 
           {!pairingSession && (
-            <Text style={styles.stepMutedNote}>
-              Gere o comando no Passo 1 para iniciar a verificação automática a cada 2 segundos.
-            </Text>
+            <Text style={styles.stepMutedNote}>Aguardando geracao do comando.</Text>
           )}
 
           {currentStatus === 'PENDING' && (
             <View style={styles.waitingStatusBox}>
               <ActivityIndicator size="small" color="#8AB4F8" />
               <Text style={styles.waitingStatusText}>
-                Aguardando execução do comando no Cloud Shell...
+                Aguardando Cloud Shell...
               </Text>
             </View>
           )}
@@ -1016,7 +999,7 @@ export const OciOnboardingScreen: React.FC<{ navigation: any }> = ({ navigation 
             style={styles.accordionHeader}
             onPress={() => setShowManualForm((v) => !v)}
           >
-            <Text style={styles.accordionTitle}>Prefiro conectar manualmente</Text>
+            <Text style={styles.accordionTitle}>Inserir credenciais manualmente</Text>
             <Text style={styles.accordionChevron}>{showManualForm ? '▲' : '▼'}</Text>
           </TouchableOpacity>
 
@@ -1139,7 +1122,7 @@ export const OciOnboardingScreen: React.FC<{ navigation: any }> = ({ navigation 
                 {isSubmittingManual ? (
                   <ActivityIndicator size="small" color="#FFFFFF" />
                 ) : (
-                  <Text style={styles.manualSubmitBtnText}>Validar na OCI e Conectar</Text>
+                  <Text style={styles.manualSubmitBtnText}>Conectar</Text>
                 )}
               </TouchableOpacity>
             </View>

@@ -1,11 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import apiClient from './apiClient';
 import { SLA_CRITICAL_THRESHOLD } from '../config/env';
-import {
-  generateSimulatedResources,
-  generateSimulatedLogs,
-  evaluateHealthStatus,
-} from './simulationService';
+import { evaluateHealthStatus } from './simulationService';
 import type {
   CloudProvider,
   CloudResource,
@@ -288,35 +284,46 @@ function mapBffInstanceToCloudResource(item: any): CloudResource {
   const cpuVal =
     typeof item.cpuPercent === 'number' && !Number.isNaN(item.cpuPercent)
       ? item.cpuPercent
-      : typeof item.metricsSummary?.cpuPercent === 'number'
-      ? item.metricsSummary.cpuPercent
-      : 24.6;
+      : typeof item.cpu === 'number' && !Number.isNaN(item.cpu)
+        ? item.cpu
+        : typeof item.metricsSummary?.cpuPercent === 'number'
+          ? item.metricsSummary.cpuPercent
+          : undefined;
   const memVal =
     typeof item.memoryPercent === 'number' && !Number.isNaN(item.memoryPercent)
       ? item.memoryPercent
-      : typeof item.metricsSummary?.memoryPercent === 'number'
-      ? item.metricsSummary.memoryPercent
-      : 42.8;
+      : typeof item.memory === 'number' && !Number.isNaN(item.memory)
+        ? item.memory
+        : typeof item.metricsSummary?.memoryPercent === 'number'
+          ? item.metricsSummary.memoryPercent
+          : undefined;
   const latencyVal =
     typeof item.latencyMs === 'number'
       ? item.latencyMs
       : typeof item.metricsSummary?.latencyMs === 'number'
-      ? item.metricsSummary.latencyMs
-      : 4.2;
+        ? item.metricsSummary.latencyMs
+        : undefined;
 
   let status: HealthStatus = 'HEALTHY';
-  if (item.status === 'CRITICAL' || item.status === 'WARNING' || item.status === 'HEALTHY') {
+  if (
+    item.status === 'CRITICAL' ||
+    item.status === 'WARNING' ||
+    item.status === 'HEALTHY' ||
+    item.status === 'OFFLINE'
+  ) {
     status = item.status;
+  } else if (item.lifecycleState === 'STOPPED') {
+    status = 'OFFLINE';
   } else if (item.lifecycleState && item.lifecycleState !== 'RUNNING') {
     status = 'WARNING';
-  } else {
-    status = evaluateHealthStatus(cpuVal, latencyVal, false);
+  } else if (typeof cpuVal === 'number') {
+    status = evaluateHealthStatus(cpuVal, latencyVal ?? 0, false);
   }
 
   return {
     id: item.ocid || item.id,
     ocid: item.ocid || item.id,
-    name: item.name || item.displayName || 'Instância OCI',
+    name: item.name || item.displayName || 'Instancia',
     service: (item.service || item.serviceType || 'OCI_COMPUTE') as CloudServiceType,
     provider: (item.provider || 'OCI') as CloudProvider,
     region: item.region || 'sa-saopaulo-1',
@@ -327,79 +334,43 @@ function mapBffInstanceToCloudResource(item: any): CloudResource {
       typeof item.availabilitySla === 'number'
         ? item.availabilitySla
         : status === 'CRITICAL'
-        ? 98.4
-        : 99.98,
-    tags: item.tags || { Environment: 'Production', ManagedBy: 'OCI-SDK' },
+          ? 98.4
+          : 99.98,
+    tags: item.tags || {},
     metricsSummary: {
       cpuPercent: cpuVal,
       memoryPercent: memVal,
       latencyMs: latencyVal,
-      diskPercent: item.metricsSummary?.diskPercent ?? 46,
-      networkThroughputMbps: item.metricsSummary?.networkThroughputMbps ?? 320,
+      diskPercent: item.metricsSummary?.diskPercent,
+      networkThroughputMbps: item.metricsSummary?.networkThroughputMbps,
     },
     monthlyCostEstimate: typeof item.monthlyCostEstimate === 'number' ? item.monthlyCostEstimate : 0,
     lastHealthCheck: item.lastSeen || item.lastHealthCheck || new Date().toISOString(),
     metadata: {
-      shape: item.shape || item.metadata?.shape || 'VM.Standard.A1.Flex',
+      shape: item.shape || item.metadata?.shape || '-',
       ocpuCount:
         typeof item.ocpus === 'number'
           ? item.ocpus
           : typeof item.metadata?.ocpuCount === 'number'
-          ? item.metadata.ocpuCount
-          : 2,
+            ? item.metadata.ocpuCount
+            : undefined,
       memoryInGBs:
         typeof item.memoryGb === 'number'
           ? item.memoryGb
           : typeof item.metadata?.memoryInGBs === 'number'
-          ? item.metadata.memoryInGBs
-          : 12,
-      availabilityDomain: item.availabilityDomain || item.metadata?.availabilityDomain || 'AD-1',
-      faultDomain: item.faultDomain || item.metadata?.faultDomain || 'FAULT-DOMAIN-1',
-      publicIp: item.publicIp || item.metadata?.publicIp || '167.234.241.171',
-      privateIp: item.privateIp || item.metadata?.privateIp || '10.0.1.70',
+            ? item.metadata.memoryInGBs
+            : undefined,
+      availabilityDomain: item.availabilityDomain || item.metadata?.availabilityDomain,
+      faultDomain: item.faultDomain || item.metadata?.faultDomain,
+      publicIp: item.publicIp || item.metadata?.publicIp,
+      privateIp: item.privateIp || item.metadata?.privateIp,
     },
   };
 }
 
 class TelemetryRepository {
-  private simulatedStore: CloudResource[] | null = null;
   private stressOverrides = new Map<string, StressOverrideState>();
   private operationalLogs = new Map<string, InstanceLogEntry[]>();
-
-  private ensureSimulatedStore(): CloudResource[] {
-    if (!this.simulatedStore) {
-      const initial = generateSimulatedResources();
-      // Adiciona mais uma instancia GCP para enriquecer a visualizacao Multi-Cloud
-      initial.push({
-        id: 'res-gcp-02',
-        name: 'GCP - Compute Engine e2-standard-4',
-        service: 'GCP_RUN',
-        provider: 'GCP',
-        region: 'southamerica-east1',
-        status: 'HEALTHY',
-        lifecycleState: 'RUNNING',
-        availabilitySla: 99.98,
-        tags: { Environment: 'Production', Role: 'Worker-Cluster' },
-        metricsSummary: {
-          cpuPercent: 31.4,
-          memoryPercent: 48.2,
-          latencyMs: 14.6,
-          diskPercent: 42,
-        },
-        monthlyCostEstimate: 64.0,
-        lastHealthCheck: new Date().toISOString(),
-        metadata: {
-          shape: 'e2-standard-4',
-          ocpuCount: 4,
-          memoryInGBs: 16,
-          publicIp: '34.95.182.40',
-          privateIp: '10.158.0.12',
-        },
-      });
-      this.simulatedStore = initial;
-    }
-    return this.simulatedStore;
-  }
 
   private applyStressOverrideToResource(resource: CloudResource): CloudResource {
     const key = resource.ocid || resource.id;
@@ -494,17 +465,16 @@ class TelemetryRepository {
   // 1. PAREAMENTO OCI CLOUD SHELL E CONEXAO MANUAL / DEMO OWNER (ETAPA 1)
   // ==========================================================================
 
-  /**
-   * Inicia sessao de pareamento por comando para o OCI Cloud Shell (POST /api/oci/pairing)
-   */
-  async createPairingSession(): Promise<{
+  private async createCloudPairingSession(provider: 'OCI' | 'AWS' | 'GCP'): Promise<{
     ok: boolean;
     data?: OciPairingSessionPayload;
     error?: string;
     code?: string;
   }> {
+    const path =
+      provider === 'AWS' ? '/aws/pairing' : provider === 'GCP' ? '/gcp/pairing' : '/oci/pairing';
     try {
-      const res = await httpClient.post<any>('/oci/pairing', {});
+      const res = await httpClient.post<any>(path, {});
 
       if (res.ok && res.data && (res.data.command || res.data.data?.command)) {
         const raw = res.data.command ? res.data : res.data.data;
@@ -533,27 +503,28 @@ class TelemetryRepository {
         error:
           res.data?.error ||
           res.error ||
-          'Não foi possível gerar o comando de pareamento no servidor BFF.',
+          `Nao foi possivel gerar o comando ${provider}.`,
       };
     } catch (err: any) {
       return {
         ok: false,
-        error: err?.message || 'Erro inesperado ao gerar comando de pareamento.',
+        error: err?.message || `Erro ao gerar comando ${provider}.`,
       };
     }
   }
 
-  /**
-   * Consulta o status da sessao de pareamento (GET /api/oci/pairing/:id/status)
-   */
-  async getPairingStatus(sessionId: string): Promise<{
+  private async getCloudPairingStatus(
+    provider: 'OCI' | 'AWS' | 'GCP',
+    sessionId: string
+  ): Promise<{
     ok: boolean;
     data?: OciPairingStatusPayload;
     error?: string;
   }> {
+    const prefix = provider === 'AWS' ? '/aws' : provider === 'GCP' ? '/gcp' : '/oci';
     try {
       const res = await httpClient.get<any>(
-        `/oci/pairing/${encodeURIComponent(sessionId)}/status`,
+        `${prefix}/pairing/${encodeURIComponent(sessionId)}/status`,
         6000
       );
 
@@ -591,14 +562,44 @@ class TelemetryRepository {
         error:
           res.data?.error ||
           res.error ||
-          'Não foi possível consultar o status do pareamento.',
+          'Nao foi possivel consultar o status do pareamento.',
       };
     } catch (err: any) {
       return {
         ok: false,
-        error: err?.message || 'Falha de comunicação ao verificar pareamento.',
+        error: err?.message || 'Falha ao verificar pareamento.',
       };
     }
+  }
+
+  /**
+   * Inicia sessao de pareamento por comando para o OCI Cloud Shell (POST /api/oci/pairing)
+   */
+  async createPairingSession() {
+    return this.createCloudPairingSession('OCI');
+  }
+
+  /**
+   * Consulta o status da sessao de pareamento OCI (GET /api/oci/pairing/:id/status)
+   */
+  async getPairingStatus(sessionId: string) {
+    return this.getCloudPairingStatus('OCI', sessionId);
+  }
+
+  async createAwsPairingSession() {
+    return this.createCloudPairingSession('AWS');
+  }
+
+  async getAwsPairingStatus(sessionId: string) {
+    return this.getCloudPairingStatus('AWS', sessionId);
+  }
+
+  async createGcpPairingSession() {
+    return this.createCloudPairingSession('GCP');
+  }
+
+  async getGcpPairingStatus(sessionId: string) {
+    return this.getCloudPairingStatus('GCP', sessionId);
   }
 
   /**
@@ -847,66 +848,54 @@ class TelemetryRepository {
       }
     }
 
-    // Provedores AWS (US14) e GCP (US15): consulta BFF real/hibrido com fallback local
+    // Provedores AWS e GCP: 100% reais no BFF com cache por usuario offline
     if (provider === 'AWS' || provider === 'GCP') {
       const endpoint = provider === 'AWS' ? '/aws/instances' : '/gcp/instances';
+      const liveSource: TelemetrySource = provider === 'AWS' ? 'LIVE_AWS' : 'LIVE_GCP';
+      const cacheKey = this.instancesCacheKey(userId, provider);
+
       const multiRes = await httpClient.get<{
         success: boolean;
         source?: TelemetrySource;
-        fallback?: boolean;
         instances?: any[];
         error?: string;
-      }>(endpoint, 10000);
+        code?: string;
+      }>(endpoint, 12000);
 
       if (multiRes.ok && multiRes.data?.success && Array.isArray(multiRes.data.instances)) {
-        const mappedMulti = multiRes.data.instances
-          .map(mapBffInstanceToCloudResource)
-          .map((inst: CloudResource) => this.applyStressOverrideToResource(inst));
-        const resolvedSource: TelemetrySource =
-          multiRes.data.source ||
-          (multiRes.data.fallback
-            ? 'SIMULATION'
-            : provider === 'AWS'
-              ? 'LIVE_AWS'
-              : 'LIVE_GCP');
+        const mappedMulti = multiRes.data.instances.map(mapBffInstanceToCloudResource);
+        await this.saveCache(cacheKey, mappedMulti);
         return {
           data: mappedMulti,
-          source: resolvedSource,
+          source: liveSource,
           cachedAt: null,
           cachedAtHHmm: null,
           permissionStatus: 'OK',
         };
       }
 
-      const allSim = this.ensureSimulatedStore();
-      const filtered = allSim
-        .filter((item) => item.provider === provider)
-        .map((item) => {
-          const jitter = Number(((Math.random() - 0.48) * 2.4).toFixed(1));
-          const baseCpu = item.metricsSummary.cpuPercent ?? 28;
-          const nextCpu = Math.max(6, Math.min(98, Number((baseCpu + jitter).toFixed(1))));
-          const isStopped = item.lifecycleState === 'STOPPED';
-          const updated: CloudResource = {
-            ...item,
-            lastHealthCheck: new Date().toISOString(),
-            metricsSummary: {
-              ...item.metricsSummary,
-              cpuPercent: isStopped ? 0 : nextCpu,
-              memoryPercent: isStopped ? 0 : item.metricsSummary.memoryPercent ?? 45,
-            },
-            status: isStopped
-              ? 'OFFLINE'
-              : evaluateHealthStatus(nextCpu, item.metricsSummary.latencyMs, false),
-          };
-          return this.applyStressOverrideToResource(updated);
-        });
+      const cachedMulti = await this.loadCache<CloudResource[]>(cacheKey);
+      if (cachedMulti && Array.isArray(cachedMulti.payload)) {
+        return {
+          data: cachedMulti.payload,
+          source: 'CACHE',
+          cachedAt: cachedMulti.cachedAt,
+          cachedAtHHmm: cachedMulti.cachedAtHHmm,
+          error: multiRes.data?.error || multiRes.error,
+          code: multiRes.data?.code,
+        };
+      }
 
       return {
-        data: filtered,
-        source: 'SIMULATION',
+        data: [],
+        source: liveSource,
         cachedAt: null,
         cachedAtHHmm: null,
-        permissionStatus: 'OK',
+        error:
+          multiRes.data?.error ||
+          multiRes.error ||
+          `Nao foi possivel carregar instancias ${provider}.`,
+        code: multiRes.data?.code,
       };
     }
 
@@ -977,62 +966,13 @@ class TelemetryRepository {
   // ==========================================================================
   // 3. METRICAS TEMPORAIS (CPU x MEMORIA + LINHA DE LIMIAR SLA 85%)
   // ==========================================================================
-  private buildFallbackTimeSeries(
-    instanceId: string,
-    window: '1h' | '24h' | '7d'
-  ): StructuredMetricsData {
-    const override = this.stressOverrides.get(instanceId);
-    const simItem = this.ensureSimulatedStore().find(
-      (i) => i.id === instanceId || i.ocid === instanceId
-    );
-
-    const isSpiking = Boolean(override?.active);
-    const targetCpu = isSpiking
-      ? override!.cpuPercent
-      : simItem?.metricsSummary.cpuPercent ?? 26.4;
-    const targetMem = isSpiking
-      ? override!.memoryPercent
-      : simItem?.metricsSummary.memoryPercent ?? 43.5;
-
-    const pointsCount = window === '1h' ? 12 : window === '24h' ? 24 : 28;
-    const stepMs =
-      window === '1h'
-        ? 5 * 60 * 1000
-        : window === '24h'
-        ? 60 * 60 * 1000
-        : 6 * 60 * 60 * 1000;
-    const now = Date.now();
-
-    const cpu: TimeSeriesPoint[] = [];
-    const memory: TimeSeriesPoint[] = [];
-
-    for (let i = pointsCount - 1; i >= 0; i--) {
-      const ts = new Date(now - i * stepMs).toISOString();
-      const wave = Math.sin(i * 0.55) * 4.5 + (Math.random() - 0.5) * 3.2;
-
-      let cpuPointVal: number;
-      let memPointVal: number;
-
-      if (isSpiking && i <= 3) {
-        cpuPointVal = Math.min(99, Number((targetCpu - i * 1.4 + (Math.random() - 0.5) * 2).toFixed(1)));
-        memPointVal = Math.min(98, Number((targetMem - i * 0.9 + (Math.random() - 0.5) * 1.5).toFixed(1)));
-      } else {
-        const baseCpu = isSpiking ? 34.0 : targetCpu;
-        const baseMem = isSpiking ? 46.0 : targetMem;
-        cpuPointVal = Math.max(5, Math.min(98, Number((baseCpu + wave).toFixed(1))));
-        memPointVal = Math.max(15, Math.min(96, Number((baseMem + wave * 0.6).toFixed(1))));
-      }
-
-      cpu.push({ timestamp: ts, value: cpuPointVal });
-      memory.push({ timestamp: ts, value: memPointVal });
-    }
-
+  private buildEmptyMetricsData(): StructuredMetricsData {
     return {
-      cpu,
-      memory,
+      cpu: [],
+      memory: [],
       slaThreshold: SLA_CRITICAL_THRESHOLD,
-      currentCpu: cpu[cpu.length - 1]?.value ?? targetCpu,
-      currentMemory: memory[memory.length - 1]?.value ?? targetMem,
+      currentCpu: 0,
+      currentMemory: 0,
     };
   }
 
@@ -1040,7 +980,8 @@ class TelemetryRepository {
     userIdOrInstanceId: string,
     instanceIdOrWindow?: string,
     windowOrAccountId: '1h' | '24h' | '7d' | string | null = '24h',
-    maybeAccountId?: string | null
+    maybeAccountId?: string | null,
+    explicitProvider?: CloudProvider
   ): Promise<MetricsResult> {
     let userId = 'default_user';
     let instanceId = userIdOrInstanceId;
@@ -1065,66 +1006,67 @@ class TelemetryRepository {
       }
     }
 
-    const isOciInstance = instanceId.startsWith('ocid1.instance.');
-    const isAwsInstance = instanceId.startsWith('i-') || instanceId.startsWith('res-aws');
-    const isGcpInstance = instanceId.startsWith('gcp-') || instanceId.startsWith('gce-') || instanceId.startsWith('res-gcp');
-    const override = this.stressOverrides.get(instanceId);
+    const isOciInstance = explicitProvider === 'OCI' || instanceId.startsWith('ocid1.instance.');
+    const isAwsInstance = explicitProvider === 'AWS' || (!isOciInstance && /^i-[0-9a-f]+/i.test(instanceId));
 
-    if (override?.active) {
-      const series = this.buildFallbackTimeSeries(instanceId, window);
-      return {
-        data: series,
-        source: isOciInstance ? 'LIVE_OCI' : 'SIMULATION',
-        cachedAt: null,
-        cachedAtHHmm: null,
-      };
-    }
+    if (!isOciInstance) {
+      const targetProvider: 'AWS' | 'GCP' = isAwsInstance ? 'AWS' : 'GCP';
+      const liveSource: TelemetrySource = targetProvider === 'AWS' ? 'LIVE_AWS' : 'LIVE_GCP';
+      const multiMetricsEndpoint =
+        targetProvider === 'AWS'
+          ? `/aws/metrics/${encodeURIComponent(instanceId)}?window=${encodeURIComponent(window)}`
+          : `/gcp/metrics/${encodeURIComponent(instanceId)}?window=${encodeURIComponent(window)}`;
+      const cacheKey = this.metricsCacheKey(userId, instanceId, window);
 
-    if (!isOciInstance && (isAwsInstance || isGcpInstance)) {
-      const multiMetricsEndpoint = isAwsInstance
-        ? `/aws/metrics/${encodeURIComponent(instanceId)}?window=${encodeURIComponent(window)}`
-        : `/gcp/metrics/${encodeURIComponent(instanceId)}?window=${encodeURIComponent(window)}`;
       const mRes = await httpClient.get<{
         success: boolean;
-        source?: TelemetrySource;
         cpu?: TimeSeriesPoint[];
         memory?: TimeSeriesPoint[];
-        currentCpu?: number;
-        currentMemory?: number;
+        currentCpu?: number | null;
+        currentMemory?: number | null;
         slaThreshold?: number;
+        error?: string;
+        code?: string;
       }>(multiMetricsEndpoint, 10000);
 
-      if (mRes.ok && mRes.data?.success && Array.isArray(mRes.data.cpu) && mRes.data.cpu.length > 0) {
+      if (mRes.ok && mRes.data?.success) {
+        const structured: StructuredMetricsData = {
+          cpu: Array.isArray(mRes.data.cpu) ? mRes.data.cpu : [],
+          memory: Array.isArray(mRes.data.memory) ? mRes.data.memory : [],
+          slaThreshold: mRes.data.slaThreshold || SLA_CRITICAL_THRESHOLD,
+          currentCpu: typeof mRes.data.currentCpu === 'number' ? mRes.data.currentCpu : 0,
+          currentMemory: typeof mRes.data.currentMemory === 'number' ? mRes.data.currentMemory : 0,
+        };
+        if (structured.cpu.length > 0 || structured.memory.length > 0) {
+          await this.saveCache(cacheKey, structured);
+        }
         return {
-          data: {
-            cpu: mRes.data.cpu,
-            memory: mRes.data.memory || [],
-            slaThreshold: mRes.data.slaThreshold || SLA_CRITICAL_THRESHOLD,
-            currentCpu: mRes.data.currentCpu ?? mRes.data.cpu[mRes.data.cpu.length - 1].value,
-            currentMemory: mRes.data.currentMemory ?? 48.0,
-          },
-          source: mRes.data.source || 'SIMULATION',
+          data: structured,
+          source: liveSource,
           cachedAt: null,
           cachedAtHHmm: null,
         };
       }
 
-      const series = this.buildFallbackTimeSeries(instanceId, window);
-      return {
-        data: series,
-        source: 'SIMULATION',
-        cachedAt: null,
-        cachedAtHHmm: null,
-      };
-    }
+      const cached = await this.loadCache<StructuredMetricsData>(cacheKey);
+      if (cached && cached.payload) {
+        return {
+          data: cached.payload,
+          source: 'CACHE',
+          cachedAt: cached.cachedAt,
+          cachedAtHHmm: cached.cachedAtHHmm,
+          error: mRes.data?.error || mRes.error,
+          code: mRes.data?.code,
+        };
+      }
 
-    if (!isOciInstance) {
-      const series = this.buildFallbackTimeSeries(instanceId, window);
       return {
-        data: series,
-        source: 'SIMULATION',
+        data: this.buildEmptyMetricsData(),
+        source: liveSource,
         cachedAt: null,
         cachedAtHHmm: null,
+        error: mRes.data?.error || mRes.error,
+        code: mRes.data?.code,
       };
     }
 
@@ -1152,18 +1094,17 @@ class TelemetryRepository {
         (Array.isArray(res.data.cpu) && res.data.cpu.length > 0) ||
         (Array.isArray(res.data.memory) && res.data.memory.length > 0);
 
-      const structured: StructuredMetricsData = hasPoints
-        ? {
-            cpu: res.data.cpu || [],
-            memory: res.data.memory || [],
-            slaThreshold: res.data.slaThreshold || SLA_CRITICAL_THRESHOLD,
-            currentCpu: typeof res.data.currentCpu === 'number' ? res.data.currentCpu : 24.6,
-            currentMemory:
-              typeof res.data.currentMemory === 'number' ? res.data.currentMemory : 42.8,
-          }
-        : this.buildFallbackTimeSeries(instanceId, window);
+      const structured: StructuredMetricsData = {
+        cpu: res.data.cpu || [],
+        memory: res.data.memory || [],
+        slaThreshold: res.data.slaThreshold || SLA_CRITICAL_THRESHOLD,
+        currentCpu: typeof res.data.currentCpu === 'number' ? res.data.currentCpu : 0,
+        currentMemory: typeof res.data.currentMemory === 'number' ? res.data.currentMemory : 0,
+      };
 
-      await this.saveCache(cacheKey, structured);
+      if (hasPoints) {
+        await this.saveCache(cacheKey, structured);
+      }
 
       return {
         data: structured,
@@ -1188,10 +1129,10 @@ class TelemetryRepository {
     }
 
     return {
-      data: this.buildFallbackTimeSeries(instanceId, window),
-      source: 'CACHE',
-      cachedAt: new Date().toISOString(),
-      cachedAtHHmm: formatHHmm(),
+      data: this.buildEmptyMetricsData(),
+      source: 'LIVE_OCI',
+      cachedAt: null,
+      cachedAtHHmm: null,
       error: res.data?.error || res.data?.message || res.error,
       code: res.data?.code,
       hint: res.data?.hint || null,
@@ -1199,7 +1140,7 @@ class TelemetryRepository {
   }
 
   // ==========================================================================
-  // 4. CENTRAL DE LOGS E AUDITORIA (OCI REAL + AWS/GCP SIMULADOS)
+  // 4. CENTRAL DE LOGS E AUDITORIA
   // ==========================================================================
   async getLogs(
     userIdOrInstanceId: string,
@@ -1209,11 +1150,13 @@ class TelemetryRepository {
           severity?: 'ALL' | 'INFO' | 'WARN' | 'ERROR';
           search?: string;
           accountId?: string | null;
+          provider?: CloudProvider;
         },
     maybeFilters?: {
       severity?: 'ALL' | 'INFO' | 'WARN' | 'ERROR';
       search?: string;
       accountId?: string | null;
+      provider?: CloudProvider;
     }
   ): Promise<LogsResult> {
     let userId = 'default_user';
@@ -1222,6 +1165,7 @@ class TelemetryRepository {
       severity?: 'ALL' | 'INFO' | 'WARN' | 'ERROR';
       search?: string;
       accountId?: string | null;
+      provider?: CloudProvider;
     } = {};
 
     if (typeof instanceIdOrFilters === 'string') {
@@ -1234,7 +1178,7 @@ class TelemetryRepository {
 
     const severity = filters.severity || 'ALL';
     const search = (filters.search || '').trim();
-    const isOciInstance = instanceId.startsWith('ocid1.instance.');
+    const isOciInstance = filters.provider === 'OCI' || instanceId.startsWith('ocid1.instance.');
 
     const applyFilter = (items: InstanceLogEntry[]): InstanceLogEntry[] => {
       return items.filter((item) => {
@@ -1253,28 +1197,11 @@ class TelemetryRepository {
     const opLogs = this.operationalLogs.get(instanceId) || [];
 
     if (!isOciInstance) {
-      const simLogs: InstanceLogEntry[] = generateSimulatedLogs(instanceId).map((l) => {
-        const rawSev = String(l.severity || 'INFO');
-        const sev: 'INFO' | 'WARN' | 'ERROR' =
-          rawSev === 'CRITICAL' || rawSev === 'ERROR'
-            ? 'ERROR'
-            : rawSev === 'WARN'
-            ? 'WARN'
-            : 'INFO';
-        return {
-          id: l.id,
-          instanceId,
-          resourceId: instanceId,
-          timestamp: l.timestamp,
-          severity: sev,
-          service: l.logGroup || 'cloud-monitor',
-          message: l.message,
-        };
-      });
-
+      const provSource: TelemetrySource =
+        filters.provider === 'AWS' || /^i-[0-9a-f]+/i.test(instanceId) ? 'LIVE_AWS' : 'LIVE_GCP';
       return {
-        data: applyFilter([...opLogs, ...simLogs]),
-        source: 'SIMULATION',
+        data: applyFilter(opLogs),
+        source: provSource,
         cachedAt: null,
         cachedAtHHmm: null,
       };
@@ -1545,26 +1472,6 @@ class TelemetryRepository {
       triggeredAt: new Date().toISOString(),
     });
 
-    // Se for instancia simulada AWS/GCP, tambem normaliza no store
-    if (this.simulatedStore) {
-      this.simulatedStore = this.simulatedStore.map((item) => {
-        if (item.id === instanceId || item.ocid === instanceId) {
-          return {
-            ...item,
-            status: 'HEALTHY',
-            availabilitySla: 99.98,
-            metricsSummary: {
-              ...item.metricsSummary,
-              cpuPercent: normalizedCpu,
-              memoryPercent: normalizedMemory,
-              latencyMs: 11.2,
-            },
-          };
-        }
-        return item;
-      });
-    }
-
     this.appendOperationalLog(
       instanceId,
       'INFO',
@@ -1590,75 +1497,20 @@ class TelemetryRepository {
     };
   }
 
-  // ==========================================================================
-  // 7. OPERACOES EM INSTANCIAS SIMULADAS (PROVISIONAR, EDITAR, EXCLUIR)
-  // ==========================================================================
-  async createInstance(params: CreateResourceParams): Promise<{
+  async createInstance(_params: CreateResourceParams): Promise<{
     ok: boolean;
     instance?: CloudResource;
     error?: string;
   }> {
-    const store = this.ensureSimulatedStore();
-    const uid = Math.random().toString(36).slice(2, 8);
-    const cpuPercent = Number((18 + Math.random() * 34).toFixed(1));
-    const memoryPercent = Number((32 + Math.random() * 35).toFixed(1));
-    const latencyMs = Number((4 + Math.random() * 18).toFixed(1));
-
-    const newResource: CloudResource = {
-      id: `res-${params.provider.toLowerCase()}-${uid}`,
-      ocid:
-        params.provider === 'OCI'
-          ? `ocid1.instance.oc1.${params.region}.ab2x.${uid}`
-          : undefined,
-      arn:
-        params.provider === 'AWS'
-          ? `arn:aws:ec2:${params.region}:123456789012:instance/i-${uid}`
-          : undefined,
-      name: params.name,
-      service: params.serviceType,
-      provider: params.provider,
-      region: params.region,
-      status: evaluateHealthStatus(cpuPercent, latencyMs, false),
-      lifecycleState: 'RUNNING',
-      availabilitySla: 99.98,
-      tags: { Environment: 'Production', ProvisionedBy: 'CloudWatch-Mobile' },
-      metricsSummary: {
-        cpuPercent,
-        memoryPercent,
-        latencyMs,
-        diskPercent: 28,
-      },
-      monthlyCostEstimate: 42.0,
-      lastHealthCheck: new Date().toISOString(),
-      metadata: {
-        shape:
-          params.shape ||
-          (params.provider === 'OCI'
-            ? 'VM.Standard.A1.Flex'
-            : params.provider === 'AWS'
-            ? 't3.large'
-            : 'e2-standard-2'),
-        ocpuCount: params.ocpuCount || 2,
-        memoryInGBs: params.memoryInGBs || 12,
-        publicIp: `167.234.${Math.floor(10 + Math.random() * 200)}.${Math.floor(10 + Math.random() * 200)}`,
-        privateIp: `10.0.1.${Math.floor(10 + Math.random() * 200)}`,
-      },
-    };
-
-    this.simulatedStore = [newResource, ...store];
     return {
-      ok: true,
-      instance: newResource,
+      ok: false,
+      error: 'Provisionamento local desativado.',
     };
   }
 
   async deleteInstance(instanceId: string): Promise<{ ok: boolean; error?: string }> {
-    const store = this.ensureSimulatedStore();
-    this.simulatedStore = store.filter(
-      (item) => item.id !== instanceId && item.ocid !== instanceId
-    );
     this.stressOverrides.delete(instanceId);
-    return { ok: true };
+    return { ok: false, error: 'Remocao local desativada.' };
   }
 
   // ==========================================================================
@@ -1753,40 +1605,17 @@ class TelemetryRepository {
       15000
     );
 
-    // Atualiza tambem store local simulada para consistencia imediata
     const targetLocalState = action === 'STOP' ? 'STOPPED' : 'RUNNING';
-    if (this.simulatedStore) {
-      this.simulatedStore = this.simulatedStore.map((item) =>
-        item.id === instanceId || item.ocid === instanceId
-          ? {
-              ...item,
-              lifecycleState: targetLocalState as any,
-              status: targetLocalState === 'STOPPED' ? 'OFFLINE' : 'HEALTHY',
-            }
-          : item
-      );
-    }
 
     if (res.ok && res.data?.success) {
       const actionLabel =
         action === 'START' ? 'Iniciar' : action === 'STOP' ? 'Parar' : 'Reiniciar';
       return {
         ok: true,
-        simulated: Boolean(res.data.simulated),
+        simulated: false,
         lifecycleState: res.data.lifecycleState || targetLocalState,
         traceId: res.data.traceId || res.traceId || null,
-        message: `${actionLabel} enviado para ${instanceName || instanceId}${
-          res.data.simulated ? ' (modo controlado)' : ''
-        }`,
-      };
-    }
-
-    if (res.isNetworkError && provider !== 'OCI') {
-      return {
-        ok: true,
-        simulated: true,
-        lifecycleState: targetLocalState,
-        message: `Acao ${action} aplicada localmente em ${instanceName || instanceId}.`,
+        message: `${actionLabel} enviado para ${instanceName || instanceId}`,
       };
     }
 
@@ -1973,7 +1802,7 @@ class TelemetryRepository {
     return null;
   }
 
-  async recordReportExport(format: 'PDF' | 'CSV', provider: CloudProvider = 'OCI'): Promise<void> {
+  async recordReportExport(format: 'PDF' = 'PDF', provider: CloudProvider = 'OCI'): Promise<void> {
     await httpClient.post('/audit/export-event', { format, provider }, 6000).catch(() => {});
   }
 

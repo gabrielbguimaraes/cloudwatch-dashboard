@@ -155,7 +155,7 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
   return (
     <SafeAreaView style={styles.safeArea}>
       <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
-        {/* Cabecalho Corporativo */}
+        {/* Cabecalho */}
         <View style={styles.header}>
           <View style={styles.logoBox}>
             <AppImage
@@ -166,34 +166,19 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
             />
           </View>
           <Text style={styles.title}>CloudWatch Mobile</Text>
-          <Text style={styles.subtitle}>Autentique-se para gerenciar sua infraestrutura</Text>
         </View>
 
         {pending2faToken ? (
-          /* ETAPA 2: VERIFICACAO 2FA (TOTP RFC 6238 OU BACKUP CODE) */
+          /* ETAPA 2: 2FA */
           <View style={styles.loginCard}>
             <View style={styles.twoFaHeaderRow}>
               <GovernanceIcon size={18} color="#93C5FD" focused />
-              <View style={{ flex: 1 }}>
-                <Text style={styles.twoFaTitle}>Verificacao em 2 Fatores (2FA)</Text>
-                <Text style={styles.twoFaSub}>
-                  Primeiro fator validado via{' '}
-                  {pending2faMethod === 'PASSWORDLESS_BIOMETRIC'
-                    ? 'Biometria Passwordless'
-                    : 'Senha'}
-                </Text>
-              </View>
+              <Text style={styles.twoFaTitle}>Codigo 2FA</Text>
             </View>
-
-            <Text style={styles.twoFaHelper}>
-              {useBackupCodeMode
-                ? 'Informe um dos codigos de recuperacao de uso unico gerados na ativacao do 2FA.'
-                : 'Digite o codigo de 6 digitos exibido no Google Authenticator, Authy ou Microsoft Authenticator.'}
-            </Text>
 
             <View style={styles.formGroup}>
               <Text style={styles.label}>
-                {useBackupCodeMode ? 'CODIGO DE RECUPERACAO (XXXX-XXXX)' : 'CODIGO TOTP (6 DIGITOS)'}
+                {useBackupCodeMode ? 'CODIGO DE RECUPERACAO' : 'CODIGO DE 6 DIGITOS'}
               </Text>
               <TextInput
                 style={[styles.input, styles.otpInput]}
@@ -217,7 +202,7 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
               {isValidating2fa ? (
                 <ActivityIndicator size="small" color="#FFFFFF" />
               ) : (
-                <Text style={styles.biometricBtnText}>Validar Codigo e Entrar</Text>
+                <Text style={styles.biometricBtnText}>Verificar</Text>
               )}
             </TouchableOpacity>
 
@@ -230,7 +215,7 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
                 activeOpacity={0.7}
               >
                 <Text style={styles.twoFaToggleLink}>
-                  {useBackupCodeMode ? 'Usar codigo do autenticador' : 'Usar codigo de recuperacao'}
+                  {useBackupCodeMode ? 'Usar autenticador' : 'Usar codigo de recuperacao'}
                 </Text>
               </TouchableOpacity>
 
@@ -246,7 +231,7 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
             </View>
           </View>
         ) : (
-          /* ETAPA 1: PASSWORDLESS BIOMETRICO + FALLBACK POR SENHA */
+          /* ETAPA 1: BIOMETRIA + SENHA */
           <View style={styles.loginCard}>
             <TouchableOpacity
               style={styles.biometricBtn}
@@ -259,24 +244,14 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
               ) : (
                 <View style={styles.biometricBtnContent}>
                   <FingerprintIcon size={18} color="#FFFFFF" />
-                  <Text style={styles.biometricBtnText}>
-                    {hasPasswordlessDevice
-                      ? 'Entrar sem Senha (Biometria)'
-                      : 'Entrar com Biometria'}
-                  </Text>
+                  <Text style={styles.biometricBtnText}>Biometria</Text>
                 </View>
               )}
             </TouchableOpacity>
 
-            {hasPasswordlessDevice && passwordlessIdentifier ? (
-              <Text style={styles.passwordlessHint}>
-                Challenge-Response HMAC-SHA256 ativo para {passwordlessIdentifier}
-              </Text>
-            ) : null}
-
             <View style={styles.dividerRow}>
               <View style={styles.dividerLine} />
-              <Text style={styles.dividerText}>OU ENTRE COM SENHA</Text>
+              <Text style={styles.dividerText}>OU</Text>
               <View style={styles.dividerLine} />
             </View>
 
@@ -286,7 +261,7 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
                 style={styles.input}
                 value={username}
                 onChangeText={setUsername}
-                placeholder="ex: seu.usuario ou nome@empresa.com"
+                placeholder="usuario ou e-mail"
                 placeholderTextColor="#5F6368"
                 autoCapitalize="none"
               />
@@ -298,7 +273,7 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
                 style={styles.input}
                 value={password}
                 onChangeText={setPassword}
-                placeholder="Senha da sua conta"
+                placeholder="Senha"
                 placeholderTextColor="#5F6368"
                 secureTextEntry
               />
@@ -319,14 +294,14 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
           </View>
         )}
 
-        {/* Rodape Limpo com Link Sutil */}
+        {/* Rodape Limpo */}
         {!pending2faToken && (
           <TouchableOpacity
             style={styles.registerLink}
             onPress={() => navigation.navigate('Register')}
             activeOpacity={0.7}
           >
-            <Text style={styles.registerLinkText}>Criar nova conta</Text>
+            <Text style={styles.registerLinkText}>Criar conta</Text>
           </TouchableOpacity>
         )}
       </ScrollView>

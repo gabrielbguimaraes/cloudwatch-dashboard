@@ -16,7 +16,7 @@ Aplicativo Android nativo multiusuario (**1:N**) desenvolvido em **React Native 
 │  ┌────────────────────┐ ┌────────────────────┐ ┌───────────────┐ ┌──────────────┐ │
 │  │ Painel Multi-Cloud │ │ Metricas & SSH     │ │ Alertas US17  │ │ Auditoria    │ │
 │  │ • Todos/OCI/AWS/GCP│ │ • Start/Stop/Reboot│ │ • Notifee +   │ │ • SLA Global │ │
-│  │ • KPIs unificados  │ │ • Step-Up Biometria│ │   Canal High  │ │ • PDF A4/CSV │ │
+│  │ • KPIs unificados  │ │ • Step-Up Biometria│ │   Canal High  │ │ • PDF A4     │ │
 │  └─────────┬──────────┘ └─────────┬──────────┘ └───────┬───────┘ └──────┬───────┘ │
 │            └──────────────────────┴──────────┬─────────┴────────────────┘         │
 │                                              ▼                                    │
@@ -68,27 +68,31 @@ Aplicativo Android nativo multiusuario (**1:N**) desenvolvido em **React Native 
 
 | ID | Historia de Usuario | Status |
 | :---: | :--- | :---: |
-| **US14** | Integracao Multi-Cloud com **Amazon Web Services (AWS)** via `@aws-sdk/client-ec2` e `@aws-sdk/client-cloudwatch`, com suporte a credenciais reais cifradas e modo demonstrativo | **Concluido** |
-| **US15** | Integracao Multi-Cloud com **Google Cloud Platform (GCP)** via OAuth2 Service Account (`google-auth-library`), Compute Engine e Cloud Monitoring, unificada no filtro "Todos" | **Concluido** |
+| **US14** | Integracao Multi-Cloud real com **Amazon Web Services (AWS)** via `@aws-sdk/client-ec2` e `@aws-sdk/client-cloudwatch`, com pareamento em 1 comando via AWS CloudShell | **Concluido** |
+| **US15** | Integracao Multi-Cloud real com **Google Cloud Platform (GCP)** via OAuth2 Service Account (`google-auth-library`), Compute Engine e Cloud Monitoring, com pareamento em 1 comando via Cloud Shell | **Concluido** |
 | **US16** | Controles operacionais remotos de ciclo de vida (**Iniciar**, **Reiniciar** e **Parar**) em OCI, AWS e GCP com confirmacao Step-Up biometrica e gravacao obrigatoria em `audit_logs` | **Concluido** |
 | **US17** | Motor de regras de alerta em segundo plano no BFF (60s) e notificacoes nativas de alta prioridade na barra do Android (`@notifee/react-native` + `POST_NOTIFICATIONS`) com som e vibracao | **Concluido** |
-| **US18** | Painel comparativo de SLA Multi-Cloud, trilha cronologica de auditoria rastreavel por `trace_id` e exportacao consolidada executiva em **PDF (A4)** e **CSV (UTF-8)** | **Concluido** |
+| **US18** | Painel comparativo de SLA Multi-Cloud, trilha cronologica de auditoria rastreavel por `trace_id` e exportacao consolidada executiva em **PDF (A4)** | **Concluido** |
 
 ---
 
 ## Novos Endpoints do BFF (Sprint 3)
 
-Todas as rotas abaixo exigem `Authorization: Bearer <accessToken>` e retornam `x-trace-id` + `x-response-time-ms`:
+Todas as rotas autenticadas exigem `Authorization: Bearer <accessToken>` e retornam `x-trace-id` + `x-response-time-ms`:
 
 | Metodo e Rota | Descricao |
 | :--- | :--- |
 | `GET /api/accounts` | Lista todas as contas vinculadas do usuario (`OCI`, `AWS` e `GCP`) sem expor chaves |
 | `DELETE /api/accounts/provider/:provider` | Remove a conta `AWS` ou `GCP` vinculada ao usuario |
-| `POST /api/aws/connect` | Valida e cifra credenciais AWS (`accessKeyId`, `secretAccessKey`, `region`) ou ativa modo `DEMO` |
-| `GET /api/aws/instances` | Lista instancias EC2 + media recente de `CPUUtilization` normalizadas (com fallback seguro) |
+| `POST /api/aws/pairing` / `GET /p/aws/:code` | Gera comando 1-clique `curl ... \| bash` e entrega script automatizado para AWS CloudShell |
+| `POST /api/aws/pair/:code` / `GET /api/aws/pairing/:id/status` | Valida credenciais AWS via SDK, cifra em AES-256-GCM e confirma sessao de pareamento |
+| `POST /api/aws/connect` | Valida e cifra credenciais AWS reais manualmente (`accessKeyId`, `secretAccessKey`, `region`) |
+| `GET /api/aws/instances` | Lista instancias EC2 reais + media recente de `CPUUtilization` |
 | `GET /api/aws/metrics/:instanceId` | Retorna serie temporal (`1h`, `24h`, `7d`) do AWS CloudWatch |
-| `POST /api/gcp/connect` | Valida `projectId`, `zone` e `serviceAccountJson` OAuth2 do GCP e cifra em AES-256-GCM |
-| `GET /api/gcp/instances` | Lista instancias do Google Compute Engine + Cloud Monitoring normalizadas |
+| `POST /api/gcp/pairing` / `GET /p/gcp/:code` | Gera comando 1-clique `curl ... \| bash` e entrega script `gcloud` para Google Cloud Shell |
+| `POST /api/gcp/pair/:code` / `GET /api/gcp/pairing/:id/status` | Valida Service Account OAuth2 via Compute Engine API e confirma sessao de pareamento |
+| `POST /api/gcp/connect` | Valida `projectId`, `zone` e `serviceAccountJson` OAuth2 reais do GCP e cifra em AES-256-GCM |
+| `GET /api/gcp/instances` | Lista instancias reais do Google Compute Engine + Cloud Monitoring |
 | `GET /api/gcp/metrics/:instanceId` | Retorna serie temporal (`1h`, `24h`, `7d`) do Cloud Monitoring |
 | `POST /api/instances/:provider/:instanceId/action` | Executa `START`, `STOP` ou `REBOOT` na nuvem correspondente e grava em `audit_logs` |
 | `GET /api/alerts` | Lista alertas recentes (`alert_events`) e contagem de pendentes (`unreadCount`) |
@@ -98,12 +102,12 @@ Todas as rotas abaixo exigem `Authorization: Bearer <accessToken>` e retornam `x
 | `POST /api/alerts/test` | Gera alerta critico imediato para validacao ao vivo na barra de notificacoes |
 | `GET /api/audit/logs` | Retorna historico paginado de `audit_logs` filtravel por provedor (`ALL`, `OCI`, `AWS`, `GCP`) |
 | `GET /api/audit/sla-summary` | Consolida SLA %, total de recursos, incidentes criticos (24h) e acoes operacionais |
-| `POST /api/audit/export-event` | Registra evento `EXPORT_REPORT` (`PDF` ou `CSV`) na trilha de auditoria |
+| `POST /api/audit/export-event` | Registra evento `EXPORT_REPORT` (`PDF`) na trilha de auditoria |
 | `GET /api/observability/health` | Telemetria interna do BFF: status do PostgreSQL, taxa de sucesso, latencia media/p50/p95 e ultimo `trace_id` |
 | `GET /api/auth/security-status` | Retorna status de Passwordless, 2FA (TOTP), dispositivos registrados e backup codes restantes |
 | `POST /api/auth/passwordless/enroll` / `DELETE /enroll/:deviceId` | Registra ou revoga dispositivo biometrico (segredo cifrado AES-256-GCM em `biometric_devices`) |
 | `POST /api/auth/passwordless/challenge` / `verify` | Fluxo Challenge-Response HMAC-SHA256 com `nonce` de uso unico (2 min, anti-replay) |
-| `POST /api/auth/2fa/setup` / `verify-setup` / `disable` | Configura TOTP RFC 6238 (QR Code + Base32 + 6 backup codes `XXXX-XXXX`) ou desativa 2FA |
+| `POST /api/auth/2fa/setup` / `verify-setup` / `disable` | Configura TOTP RFC 6238 (chave Base32 copiavel + deep-link `otpauth://` + 6 backup codes) ou desativa 2FA |
 | `POST /api/auth/2fa/validate-login` | Conclui login (senha ou passwordless) validando `tempToken` (`scope=2fa_pending`) + TOTP ou backup code |
 
 ---
@@ -127,7 +131,7 @@ pm2 restart cloudwatch-api
 # 1. Checagem estatica TypeScript
 npx tsc --noEmit
 
-# 2. Validacao de requisitos mobile, criptografia, multi-cloud, CSV e politica zero-emoji
+# 2. Validacao de requisitos mobile, criptografia, multi-cloud, PDF-only e politica zero-emoji
 node test-validation.js
 
 # 3. Suite de seguranca BFF, isolamento A/B, AWS/GCP, Start/Stop/Reboot, Alertas e Observabilidade

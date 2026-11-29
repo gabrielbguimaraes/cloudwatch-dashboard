@@ -1,11 +1,9 @@
 /**
- * MultiCloudConnectModal - Pareamento Multi-Cloud Unificado (US14 AWS & US15 GCP)
- * Oferece duas opcoes claras e sobrias:
- *  1. Conectar Conta Real (validacao de formato e criptografia AES-256-GCM no BFF)
- *  2. Ativar Ambiente Demonstrativo (motor dinamico controlado sem exigir conta paga)
+ * MultiCloudConnectModal - Pareamento 1-Comando AWS & GCP (100% Real) + Formulario Manual Discreto
+ * Politica Visual: Material Design 3 Dark sobrio, minimalista, ZERO emojis, ZERO modo demo.
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -16,9 +14,17 @@ import {
   StyleSheet,
   ActivityIndicator,
   Platform,
+  NativeModules,
+  Share,
 } from 'react-native';
 import { CloudLogo } from './common/CloudLogo';
+import { CopyIcon, ShareIcon } from './common/AppIcons';
 import { NEUTRAL_THEME } from '../theme/tokens';
+import {
+  telemetryRepository,
+  OciPairingSessionPayload,
+  OciPairingStatusPayload,
+} from '../services/telemetryRepository';
 
 interface MultiCloudConnectModalProps {
   visible: boolean;
@@ -29,6 +35,7 @@ interface MultiCloudConnectModalProps {
     credentials: Record<string, string>,
     enableBiometrics: boolean
   ) => Promise<{ success: boolean; error?: string }>;
+  onPairedSuccess?: (provider: 'AWS' | 'GCP') => Promise<void> | void;
 }
 
 export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
@@ -36,8 +43,15 @@ export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
   provider,
   onClose,
   onConnect,
+  onPairedSuccess,
 }) => {
-  const [tab, setTab] = useState<'REAL' | 'DEMO'>('REAL');
+  const [pairingSession, setPairingSession] = useState<OciPairingSessionPayload | null>(null);
+  const [pairingStatus, setPairingStatus] = useState<OciPairingStatusPayload | null>(null);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [copiedFeedback, setCopiedFeedback] = useState(false);
+  const [remainingSeconds, setRemainingSeconds] = useState(0);
+
+  const [showManual, setShowManual] = useState(false);
   const [awsAccessKeyId, setAwsAccessKeyId] = useState('');
   const [awsSecretAccessKey, setAwsSecretAccessKey] = useState('');
   const [awsRegion, setAwsRegion] = useState('us-east-1');
@@ -49,20 +63,132 @@ export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const completedSessionRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (visible) {
       setErrorMessage(null);
       setIsSubmitting(false);
-      setTab('REAL');
+      setIsGenerating(false);
+      setPairingSession(null);
+      setPairingStatus(null);
+      setCopiedFeedback(false);
+      setShowManual(false);
+      completedSessionRef.current = null;
     }
   }, [visible, provider]);
+
+  useEffect(() => {
+    if (!pairingSession?.expiresAt) {
+      setRemainingSeconds(0);
+      return;
+    }
+    const updateTimer = () => {
+      const diffMs = new Date(pairingSession.expiresAt).getTime() - Date.now();
+      setRemainingSeconds(Math.max(0, Math.floor(diffMs / 1000)));
+    };
+    updateTimer();
+    const interval = setInterval(updateTimer, 1000);
+    return () => clearInterval(interval);
+  }, [pairingSession?.expiresAt]);
+
+  useEffect(() => {
+    if (!visible || !provider || !pairingSession?.id) return;
+    if (
+      pairingStatus &&
+      (pairingStatus.status === 'CONNECTED' ||
+        pairingStatus.status === 'COMPLETED' ||
+        pairingStatus.status === 'EXPIRED' ||
+        pairingStatus.status === 'FAILED')
+    ) {
+      return;
+    }
+
+    let active = true;
+    const poll = async () => {
+      try {
+        const res =
+          provider === 'AWS'
+            ? await telemetryRepository.getAwsPairingStatus(pairingSession.id)
+            : await telemetryRepository.getGcpPairingStatus(pairingSession.id);
+
+        if (!active || !res.ok || !res.data) return;
+        setPairingStatus(res.data);
+
+        if (
+          (res.data.status === 'CONNECTED' ||
+            res.data.status === 'COMPLETED' ||
+            res.data.completed) &&
+          completedSessionRef.current !== pairingSession.id
+        ) {
+          completedSessionRef.current = pairingSession.id;
+          await onPairedSuccess?.(provider);
+          onClose();
+        } else if (res.data.status === 'FAILED' && res.data.errorMessage) {
+          setErrorMessage(res.data.errorMessage);
+        }
+      } catch {
+        // ignora falha transiente no polling
+      }
+    };
+
+    poll();
+    const timer = setInterval(poll, 2000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [visible, provider, pairingSession?.id, pairingStatus?.status, onClose, onPairedSuccess]);
 
   if (!provider) return null;
 
   const isAws = provider === 'AWS';
   const accentColor = isAws ? '#FF9900' : '#4285F4';
 
-  const handleSubmitReal = async () => {
+  const handleGenerateCommand = async () => {
+    setErrorMessage(null);
+    setPairingStatus(null);
+    setCopiedFeedback(false);
+    setIsGenerating(true);
+    try {
+      const res = isAws
+        ? await telemetryRepository.createAwsPairingSession()
+        : await telemetryRepository.createGcpPairingSession();
+
+      if (!res.ok || !res.data) {
+        setErrorMessage(res.error || `Falha ao gerar comando ${provider}.`);
+        return;
+      }
+      setPairingSession(res.data);
+    } catch (err: any) {
+      setErrorMessage(err?.message || `Erro ao gerar comando ${provider}.`);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const handleCopyCommand = async () => {
+    if (!pairingSession?.command) return;
+    try {
+      const clipboard = (NativeModules as any)?.Clipboard;
+      if (clipboard && typeof clipboard.setString === 'function') {
+        clipboard.setString(pairingSession.command);
+        setCopiedFeedback(true);
+        setTimeout(() => setCopiedFeedback(false), 2500);
+        return;
+      }
+      await Share.share({ message: pairingSession.command });
+    } catch {
+      setErrorMessage('Nao foi possivel copiar o comando.');
+    }
+  };
+
+  const handleShareCommand = async () => {
+    if (!pairingSession?.command) return;
+    await Share.share({ message: pairingSession.command }).catch(() => {});
+  };
+
+  const handleSubmitManual = async () => {
     setErrorMessage(null);
     if (isAws) {
       const cleanKey = awsAccessKeyId.trim().toUpperCase();
@@ -70,17 +196,15 @@ export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
       const cleanRegion = awsRegion.trim().toLowerCase();
 
       if (!/^(AKIA|ASIA)[A-Z0-9]{16}$/.test(cleanKey)) {
-        setErrorMessage(
-          'Informe um Access Key ID valido (iniciando com AKIA ou ASIA e 20 caracteres).'
-        );
+        setErrorMessage('Access Key ID invalida.');
         return;
       }
       if (cleanSecret.length < 16) {
-        setErrorMessage('Informe a Secret Access Key completa da AWS.');
+        setErrorMessage('Secret Access Key invalida.');
         return;
       }
       if (!/^[a-z]{2}-[a-z]+-\d+$/.test(cleanRegion)) {
-        setErrorMessage('Informe uma regiao AWS valida (ex.: us-east-1 ou sa-east-1).');
+        setErrorMessage('Regiao invalida.');
         return;
       }
 
@@ -91,7 +215,6 @@ export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
           accessKeyId: cleanKey,
           secretAccessKey: cleanSecret,
           region: cleanRegion,
-          mode: 'USER_API_KEY',
         },
         false
       );
@@ -100,7 +223,7 @@ export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
         setAwsSecretAccessKey('');
         onClose();
       } else {
-        setErrorMessage(res.error || 'Falha ao conectar conta AWS.');
+        setErrorMessage(res.error || 'Falha ao conectar AWS.');
       }
       return;
     }
@@ -110,17 +233,15 @@ export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
     const cleanSa = gcpServiceAccountJson.trim();
 
     if (!/^[a-z][a-z0-9-]{4,29}$/.test(cleanProject)) {
-      setErrorMessage('Informe um Project ID valido do Google Cloud (ex.: meu-projeto-gcp).');
+      setErrorMessage('Project ID invalido.');
       return;
     }
     if (!/^[a-z]+-[a-z]+\d+-[a-z]$/.test(cleanZone)) {
-      setErrorMessage('Informe uma zona Compute Engine valida (ex.: southamerica-east1-b).');
+      setErrorMessage('Zona invalida.');
       return;
     }
     if (!cleanSa.includes('client_email') || !cleanSa.includes('private_key')) {
-      setErrorMessage(
-        'Cole o conteudo JSON da Service Account contendo client_email e private_key.'
-      );
+      setErrorMessage('JSON da Service Account invalido.');
       return;
     }
 
@@ -131,7 +252,6 @@ export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
         projectId: cleanProject,
         zone: cleanZone,
         serviceAccountJson: cleanSa,
-        mode: 'USER_API_KEY',
       },
       false
     );
@@ -140,35 +260,14 @@ export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
       setGcpServiceAccountJson('');
       onClose();
     } else {
-      setErrorMessage(res.error || 'Falha ao conectar projeto Google Cloud.');
+      setErrorMessage(res.error || 'Falha ao conectar GCP.');
     }
   };
 
-  const handleActivateDemo = async () => {
-    setErrorMessage(null);
-    setIsSubmitting(true);
-
-    const demoPayload: Record<string, string> = isAws
-      ? {
-          accessKeyId: 'AKIADEMOCLOUDWATCH01',
-          secretAccessKey: 'demo-aws-secret-cloudwatch-fallback',
-          region: awsRegion.trim() || 'us-east-1',
-          mode: 'DEMO',
-        }
-      : {
-          projectId: gcpProjectId.trim() || 'cloudwatch-gcp-prd',
-          zone: gcpZone.trim() || 'southamerica-east1-b',
-          serviceAccountJson: 'DEMO',
-          mode: 'DEMO',
-        };
-
-    const res = await onConnect(provider, demoPayload, false);
-    setIsSubmitting(false);
-    if (res.success) {
-      onClose();
-    } else {
-      setErrorMessage(res.error || `Nao foi possivel ativar o ambiente demonstrativo ${provider}.`);
-    }
+  const formatTimer = (sec: number) => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
 
   return (
@@ -178,145 +277,156 @@ export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
           <View style={styles.grabber} />
 
           <View style={styles.headerRow}>
-            <CloudLogo provider={provider} size={34} />
-            <View style={{ flex: 1 }}>
-              <Text style={styles.title}>
-                {isAws ? 'Amazon Web Services (AWS)' : 'Google Cloud Platform (GCP)'}
-              </Text>
-              <Text style={styles.subtitle}>
-                {isAws
-                  ? 'EC2 & CloudWatch via SDK Oficial'
-                  : 'Compute Engine & Cloud Monitoring via OAuth2'}
-              </Text>
-            </View>
-          </View>
-
-          <View style={styles.modeSwitchRow}>
-            <TouchableOpacity
-              style={[
-                styles.modeBtn,
-                tab === 'REAL' && { borderColor: accentColor, backgroundColor: '#1E2530' },
-              ]}
-              onPress={() => {
-                setTab('REAL');
-                setErrorMessage(null);
-              }}
-              activeOpacity={0.8}
-            >
-              <Text style={[styles.modeBtnText, tab === 'REAL' && { color: '#FFFFFF' }]}>
-                Conectar Conta Real
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[
-                styles.modeBtn,
-                tab === 'DEMO' && { borderColor: accentColor, backgroundColor: '#1E2530' },
-              ]}
-              onPress={() => {
-                setTab('DEMO');
-                setErrorMessage(null);
-              }}
-              activeOpacity={0.8}
-            >
-              <Text style={[styles.modeBtnText, tab === 'DEMO' && { color: '#FFFFFF' }]}>
-                Ambiente Demonstrativo
-              </Text>
-            </TouchableOpacity>
+            <CloudLogo provider={provider} size={32} />
+            <Text style={styles.title}>Conectar {provider}</Text>
           </View>
 
           <ScrollView style={styles.bodyScroll} keyboardShouldPersistTaps="handled">
-            {tab === 'REAL' ? (
-              isAws ? (
-                <View style={styles.formBlock}>
-                  <Text style={styles.inputLabel}>ACCESS KEY ID</Text>
-                  <TextInput
-                    style={styles.input}
-                    placeholder="AKIAIOSFODNN7EXAMPLE"
-                    placeholderTextColor="#6B7280"
-                    autoCapitalize="characters"
-                    value={awsAccessKeyId}
-                    onChangeText={setAwsAccessKeyId}
-                  />
-
-                  <Text style={styles.inputLabel}>SECRET ACCESS KEY</Text>
-                  <TextInput
-                    style={styles.input}
-                    placeholder="Chave secreta IAM somente leitura"
-                    placeholderTextColor="#6B7280"
-                    secureTextEntry
-                    autoCapitalize="none"
-                    value={awsSecretAccessKey}
-                    onChangeText={setAwsSecretAccessKey}
-                  />
-
-                  <Text style={styles.inputLabel}>REGIAO AWS</Text>
-                  <TextInput
-                    style={styles.input}
-                    placeholder="us-east-1 ou sa-east-1"
-                    placeholderTextColor="#6B7280"
-                    autoCapitalize="none"
-                    value={awsRegion}
-                    onChangeText={setAwsRegion}
-                  />
-
-                  <Text style={styles.securityNote}>
-                    As credenciais sao validadas e cifradas com AES-256-GCM exclusivamente no
-                    servidor BFF, sem armazenamento em texto claro no aparelho.
-                  </Text>
-                </View>
+            {/* FLUXO 1-COMANDO VIA CLOUD SHELL */}
+            <TouchableOpacity
+              style={[styles.primaryCmdBtn, { backgroundColor: accentColor }]}
+              onPress={handleGenerateCommand}
+              disabled={isGenerating}
+              activeOpacity={0.85}
+            >
+              {isGenerating ? (
+                <ActivityIndicator size="small" color={isAws ? '#111827' : '#FFFFFF'} />
               ) : (
-                <View style={styles.formBlock}>
-                  <Text style={styles.inputLabel}>PROJECT ID</Text>
-                  <TextInput
-                    style={styles.input}
-                    placeholder="meu-projeto-gcp-01"
-                    placeholderTextColor="#6B7280"
-                    autoCapitalize="none"
-                    value={gcpProjectId}
-                    onChangeText={setGcpProjectId}
-                  />
-
-                  <Text style={styles.inputLabel}>ZONA COMPUTE ENGINE</Text>
-                  <TextInput
-                    style={styles.input}
-                    placeholder="southamerica-east1-b"
-                    placeholderTextColor="#6B7280"
-                    autoCapitalize="none"
-                    value={gcpZone}
-                    onChangeText={setGcpZone}
-                  />
-
-                  <Text style={styles.inputLabel}>JSON DA SERVICE ACCOUNT (OAUTH2)</Text>
-                  <TextInput
-                    style={[styles.input, styles.multilineInput]}
-                    placeholder='{"type":"service_account","project_id":"...","client_email":"...","private_key":"-----BEGIN PRIVATE KEY-----..."}'
-                    placeholderTextColor="#6B7280"
-                    multiline
-                    autoCapitalize="none"
-                    value={gcpServiceAccountJson}
-                    onChangeText={setGcpServiceAccountJson}
-                  />
-
-                  <Text style={styles.securityNote}>
-                    A chave privada da Service Account e descartada da memoria local logo apos o
-                    envio seguro ao BFF (AES-256-GCM).
-                  </Text>
-                </View>
-              )
-            ) : (
-              <View style={styles.demoCard}>
-                <View style={styles.demoBadgeRow}>
-                  <View style={styles.demoBadge}>
-                    <Text style={styles.demoBadgeText}>SIMULADO CONTROLADO</Text>
-                  </View>
-                </View>
-                <Text style={styles.demoTitle}>
-                  Ativar Ambiente Demonstrativo ({provider})
+                <Text style={[styles.primaryCmdText, { color: isAws ? '#111827' : '#FFFFFF' }]}>
+                  {pairingSession ? 'Gerar novo comando' : 'Gerar comando (Cloud Shell)'}
                 </Text>
-                <Text style={styles.demoDesc}>
-                  Conecta imediatamente instancias demonstrativas de {isAws ? 'AWS EC2' : 'Google Compute Engine'} ao seu painel unificado para validar o filtro Multi-Cloud, acoes operacionais Start/Stop/Reboot, alertas e relatorios consolidados sem exigir faturamento ativo em {provider}.
+              )}
+            </TouchableOpacity>
+
+            {pairingSession?.command ? (
+              <View style={styles.commandCard}>
+                <Text selectable style={styles.commandMono}>
+                  {pairingSession.command}
                 </Text>
+
+                <View style={styles.cmdActionsRow}>
+                  <TouchableOpacity
+                    style={styles.copyBtn}
+                    onPress={handleCopyCommand}
+                    activeOpacity={0.8}
+                  >
+                    <CopyIcon size={13} color="#FFFFFF" />
+                    <Text style={styles.copyBtnText}>
+                      {copiedFeedback ? 'Copiado' : 'Copiar'}
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.shareBtn}
+                    onPress={handleShareCommand}
+                    activeOpacity={0.8}
+                  >
+                    <ShareIcon size={13} color="#E2E8F0" />
+                    <Text style={styles.shareBtnText}>Compartilhar</Text>
+                  </TouchableOpacity>
+                </View>
+
+                <View style={styles.pollRow}>
+                  <ActivityIndicator size="small" color="#93C5FD" />
+                  <Text style={styles.pollText}>Aguardando Cloud Shell...</Text>
+                  <Text style={styles.timerMono}>{formatTimer(remainingSeconds)}</Text>
+                </View>
+              </View>
+            ) : null}
+
+            {/* ALTERNATIVA MANUAL COLAPSAVEL */}
+            <TouchableOpacity
+              style={styles.manualToggle}
+              onPress={() => setShowManual((v) => !v)}
+              activeOpacity={0.75}
+            >
+              <Text style={styles.manualToggleText}>
+                {showManual ? 'Ocultar credenciais manuais' : 'Inserir credenciais manualmente'}
+              </Text>
+            </TouchableOpacity>
+
+            {showManual && (
+              <View style={styles.formBlock}>
+                {isAws ? (
+                  <>
+                    <Text style={styles.inputLabel}>ACCESS KEY ID</Text>
+                    <TextInput
+                      style={styles.input}
+                      placeholder="AKIA..."
+                      placeholderTextColor="#6B7280"
+                      autoCapitalize="characters"
+                      value={awsAccessKeyId}
+                      onChangeText={setAwsAccessKeyId}
+                    />
+
+                    <Text style={styles.inputLabel}>SECRET ACCESS KEY</Text>
+                    <TextInput
+                      style={styles.input}
+                      placeholder="Chave secreta"
+                      placeholderTextColor="#6B7280"
+                      secureTextEntry
+                      autoCapitalize="none"
+                      value={awsSecretAccessKey}
+                      onChangeText={setAwsSecretAccessKey}
+                    />
+
+                    <Text style={styles.inputLabel}>REGIAO</Text>
+                    <TextInput
+                      style={styles.input}
+                      placeholder="us-east-1"
+                      placeholderTextColor="#6B7280"
+                      autoCapitalize="none"
+                      value={awsRegion}
+                      onChangeText={setAwsRegion}
+                    />
+                  </>
+                ) : (
+                  <>
+                    <Text style={styles.inputLabel}>PROJECT ID</Text>
+                    <TextInput
+                      style={styles.input}
+                      placeholder="meu-projeto-gcp"
+                      placeholderTextColor="#6B7280"
+                      autoCapitalize="none"
+                      value={gcpProjectId}
+                      onChangeText={setGcpProjectId}
+                    />
+
+                    <Text style={styles.inputLabel}>ZONA</Text>
+                    <TextInput
+                      style={styles.input}
+                      placeholder="southamerica-east1-b"
+                      placeholderTextColor="#6B7280"
+                      autoCapitalize="none"
+                      value={gcpZone}
+                      onChangeText={setGcpZone}
+                    />
+
+                    <Text style={styles.inputLabel}>JSON DA SERVICE ACCOUNT</Text>
+                    <TextInput
+                      style={[styles.input, styles.multilineInput]}
+                      placeholder='{"type":"service_account",...}'
+                      placeholderTextColor="#6B7280"
+                      multiline
+                      autoCapitalize="none"
+                      value={gcpServiceAccountJson}
+                      onChangeText={setGcpServiceAccountJson}
+                    />
+                  </>
+                )}
+
+                <TouchableOpacity
+                  style={[styles.manualSubmitBtn, { borderColor: accentColor }]}
+                  onPress={handleSubmitManual}
+                  disabled={isSubmitting}
+                  activeOpacity={0.85}
+                >
+                  {isSubmitting ? (
+                    <ActivityIndicator size="small" color="#F1F5F9" />
+                  ) : (
+                    <Text style={styles.manualSubmitText}>Conectar</Text>
+                  )}
+                </TouchableOpacity>
               </View>
             )}
 
@@ -327,31 +437,14 @@ export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
             )}
           </ScrollView>
 
-          <View style={styles.footerRow}>
-            <TouchableOpacity
-              style={styles.cancelBtn}
-              onPress={onClose}
-              disabled={isSubmitting}
-              activeOpacity={0.8}
-            >
-              <Text style={styles.cancelText}>Cancelar</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.confirmBtn, { backgroundColor: accentColor }]}
-              onPress={tab === 'REAL' ? handleSubmitReal : handleActivateDemo}
-              disabled={isSubmitting}
-              activeOpacity={0.85}
-            >
-              {isSubmitting ? (
-                <ActivityIndicator size="small" color="#0B0F17" />
-              ) : (
-                <Text style={[styles.confirmText, { color: isAws ? '#111827' : '#FFFFFF' }]}>
-                  {tab === 'REAL' ? 'Validar e Conectar' : 'Ativar Demonstracao'}
-                </Text>
-              )}
-            </TouchableOpacity>
-          </View>
+          <TouchableOpacity
+            style={styles.cancelBtn}
+            onPress={onClose}
+            disabled={isSubmitting}
+            activeOpacity={0.8}
+          >
+            <Text style={styles.cancelText}>Fechar</Text>
+          </TouchableOpacity>
         </View>
       </View>
     </Modal>
@@ -386,43 +479,107 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
-    marginBottom: 14,
+    marginBottom: 16,
   },
   title: {
     color: '#F1F5F9',
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  subtitle: {
-    color: '#94A3B8',
-    fontSize: 12,
-    marginTop: 2,
-  },
-  modeSwitchRow: {
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: 14,
-  },
-  modeBtn: {
-    flex: 1,
-    paddingVertical: 10,
-    borderRadius: 9,
-    borderWidth: 1,
-    borderColor: '#2B3240',
-    backgroundColor: '#141820',
-    alignItems: 'center',
-  },
-  modeBtnText: {
-    color: '#94A3B8',
-    fontSize: 12,
+    fontSize: 17,
     fontWeight: '700',
   },
   bodyScroll: {
-    maxHeight: 360,
+    maxHeight: 420,
+  },
+  primaryCmdBtn: {
+    borderRadius: 10,
+    paddingVertical: 13,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 12,
+  },
+  primaryCmdText: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  commandCard: {
+    backgroundColor: '#0F131A',
+    borderWidth: 1,
+    borderColor: '#28303E',
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 12,
+    gap: 10,
+  },
+  commandMono: {
+    color: '#93C5FD',
+    fontSize: 11.5,
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    lineHeight: 17,
+  },
+  cmdActionsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  copyBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#1D4ED8',
+    borderRadius: 8,
+    paddingVertical: 9,
+  },
+  copyBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  shareBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#1E2634',
+    borderWidth: 1,
+    borderColor: '#334155',
+    borderRadius: 8,
+    paddingVertical: 9,
+  },
+  shareBtnText: {
+    color: '#E2E8F0',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  pollRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingTop: 4,
+  },
+  pollText: {
+    flex: 1,
+    color: '#94A3B8',
+    fontSize: 12,
+  },
+  timerMono: {
+    color: '#93C5FD',
+    fontSize: 11.5,
+    fontWeight: '700',
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+  },
+  manualToggle: {
+    paddingVertical: 10,
+    alignItems: 'center',
+  },
+  manualToggleText: {
+    color: '#93C5FD',
+    fontSize: 12,
+    fontWeight: '600',
   },
   formBlock: {
     gap: 6,
-    paddingBottom: 8,
+    paddingBottom: 10,
   },
   inputLabel: {
     color: '#94A3B8',
@@ -444,55 +601,25 @@ const styles = StyleSheet.create({
     fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
   },
   multilineInput: {
-    minHeight: 92,
+    minHeight: 84,
     textAlignVertical: 'top',
   },
-  securityNote: {
-    color: '#64748B',
-    fontSize: 11,
-    lineHeight: 16,
-    marginTop: 6,
-  },
-  demoCard: {
-    backgroundColor: '#131822',
+  manualSubmitBtn: {
+    marginTop: 10,
+    backgroundColor: '#1E2532',
     borderWidth: 1,
-    borderColor: '#273246',
-    borderRadius: 12,
-    padding: 16,
-    marginVertical: 6,
+    borderRadius: 9,
+    paddingVertical: 11,
+    alignItems: 'center',
   },
-  demoBadgeRow: {
-    flexDirection: 'row',
-    marginBottom: 8,
-  },
-  demoBadge: {
-    backgroundColor: '#1E293B',
-    borderWidth: 1,
-    borderColor: '#334155',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 5,
-  },
-  demoBadgeText: {
-    color: '#93C5FD',
-    fontSize: 10,
-    fontWeight: '800',
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-  },
-  demoTitle: {
-    color: '#E2E8F0',
-    fontSize: 14,
+  manualSubmitText: {
+    color: '#F1F5F9',
+    fontSize: 13,
     fontWeight: '700',
-    marginBottom: 6,
-  },
-  demoDesc: {
-    color: '#94A3B8',
-    fontSize: 12,
-    lineHeight: 18,
   },
   errorBox: {
     marginTop: 10,
-    padding: 11,
+    padding: 10,
     borderRadius: 8,
     backgroundColor: 'rgba(220, 38, 38, 0.14)',
     borderWidth: 1,
@@ -501,15 +628,9 @@ const styles = StyleSheet.create({
   errorText: {
     color: '#FCA5A5',
     fontSize: 12,
-    lineHeight: 17,
-  },
-  footerRow: {
-    flexDirection: 'row',
-    gap: 10,
-    marginTop: 16,
   },
   cancelBtn: {
-    flex: 1,
+    marginTop: 14,
     paddingVertical: 12,
     borderRadius: 10,
     borderWidth: 1,
@@ -521,16 +642,5 @@ const styles = StyleSheet.create({
     color: '#CBD5E1',
     fontSize: 13,
     fontWeight: '700',
-  },
-  confirmBtn: {
-    flex: 1.4,
-    paddingVertical: 12,
-    borderRadius: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  confirmText: {
-    fontSize: 13,
-    fontWeight: '800',
   },
 });

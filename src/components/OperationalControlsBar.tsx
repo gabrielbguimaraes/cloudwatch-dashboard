@@ -117,7 +117,7 @@ export const OperationalControlsBar: React.FC<OperationalControlsBarProps> = ({
   return (
     <View style={[styles.container, compact && styles.containerCompact]}>
       <View style={styles.headerRow}>
-        <Text style={styles.sectionLabel}>CONTROLES OPERACIONAIS</Text>
+        <Text style={styles.sectionLabel}>CONTROLES</Text>
         {transitionalLabel ? (
           <View style={styles.transitionalPill}>
             <ActivityIndicator size="small" color="#FBBF24" style={{ transform: [{ scale: 0.7 }] }} />
@@ -198,23 +198,21 @@ export const OperationalControlsBar: React.FC<OperationalControlsBarProps> = ({
           <View style={styles.modalCard}>
             <View style={styles.modalHeaderBadge}>
               <FingerprintIcon size={15} color="#FCA5A5" />
-              <Text style={styles.modalHeaderBadgeText}>CONFIRMACAO DE IMPACTO OPERACIONAL</Text>
+              <Text style={styles.modalHeaderBadgeText}>CONFIRMACAO</Text>
             </View>
 
             <Text style={styles.modalTitle}>
-              {stepUpAction === 'STOP'
-                ? 'Confirmar desligamento da instancia?'
-                : 'Confirmar reinicializacao da instancia?'}
+              {stepUpAction === 'STOP' ? 'Parar instancia?' : 'Reiniciar instancia?'}
             </Text>
 
             <Text style={styles.modalInstanceMeta}>
-              {instance.name} ({instance.provider} - {instance.region})
+              {instance.name} ({instance.provider})
             </Text>
 
             <Text style={styles.modalImpactText}>
               {stepUpAction === 'STOP'
-                ? 'Esta acao enviara o comando STOP ao provedor e interrompera imediatamente as conexoes ativas neste servidor. Toda a execucao sera gravada na trilha de auditoria.'
-                : 'Esta acao executara um Soft Reset no sistema operacional da instancia, causando indisponibilidade temporaria de servicos durante o reboot.'}
+                ? 'Interrompe a execucao da instancia na nuvem.'
+                : 'Reinicia o sistema operacional da instancia.'}
             </Text>
 
             <View style={styles.modalActionsRow}>
@@ -235,9 +233,7 @@ export const OperationalControlsBar: React.FC<OperationalControlsBarProps> = ({
                 activeOpacity={0.85}
               >
                 <FingerprintIcon size={15} color="#FFFFFF" />
-                <Text style={styles.modalConfirmText}>
-                  {stepUpAction === 'STOP' ? 'Validar e Parar' : 'Validar e Reiniciar'}
-                </Text>
+                <Text style={styles.modalConfirmText}>Confirmar</Text>
               </TouchableOpacity>
             </View>
           </View>

@@ -342,10 +342,15 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             region: awsAcc.region || 'us-east-1',
             subscribedRegions: awsAcc.subscribedRegions || [awsAcc.region || 'us-east-1'],
             permissionStatus: 'OK',
-            authMode: awsAcc.authMode || 'USER_API_KEY',
+            authMode: 'USER_API_KEY',
             credentials: {},
             lastSyncedAt: new Date().toISOString(),
           },
+        };
+      } else {
+        baseAccounts = {
+          ...baseAccounts,
+          AWS: createEmptyAccountsState().AWS,
         };
       }
 
@@ -363,10 +368,15 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             region: gcpAcc.region || 'southamerica-east1-b',
             subscribedRegions: gcpAcc.subscribedRegions || [gcpAcc.region || 'southamerica-east1-b'],
             permissionStatus: 'OK',
-            authMode: gcpAcc.authMode || 'USER_API_KEY',
+            authMode: 'USER_API_KEY',
             credentials: {},
             lastSyncedAt: new Date().toISOString(),
           },
+        };
+      } else {
+        baseAccounts = {
+          ...baseAccounts,
+          GCP: createEmptyAccountsState().GCP,
         };
       }
     }
@@ -1009,8 +1019,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   /**
    * Conexao de conta de nuvem:
-   * - OCI: validacao real e persistencia criptografada AES-256-GCM no BFF (POST /api/oci/accounts)
-   * - AWS e GCP: vinculacao hibrida de telemetria simulada Multi-Cloud
+   * - OCI, AWS e GCP: validacao real e persistencia criptografada AES-256-GCM no BFF
    */
   const linkCloudProvider = async (
     provider: SupportedCloud,
@@ -1018,7 +1027,6 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     enableBiometrics: boolean
   ): Promise<{ success: boolean; error?: string; permissionStatus?: string; hint?: string }> => {
     if (provider === 'AWS' || provider === 'GCP') {
-      const connectMode = credentials.mode === 'DEMO' ? 'DEMO' : 'USER_API_KEY';
       const defaultRegion =
         provider === 'AWS'
           ? (credentials.region || 'us-east-1').trim()
@@ -1031,18 +1039,15 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
               accessKeyId: credentials.accessKeyId || '',
               secretAccessKey: credentials.secretAccessKey || '',
               region: defaultRegion,
-              mode: connectMode,
             }
           : {
               projectId: credentials.projectId || '',
               zone: defaultRegion,
               serviceAccountJson: credentials.serviceAccountJson || '',
-              mode: connectMode,
             };
 
       const bffRes = await apiClient.post<{
         success: boolean;
-        mode?: 'USER_API_KEY' | 'DEMO';
         account?: any;
         error?: string;
       }>(endpoint, bffBody);
@@ -1051,74 +1056,34 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       if (credentials.secretAccessKey) credentials.secretAccessKey = '';
       if (credentials.serviceAccountJson) credentials.serviceAccountJson = '';
 
-      if (!bffRes.ok && !bffRes.isNetworkError) {
+      if (!bffRes.ok || !bffRes.data?.success) {
         return {
           success: false,
-          error:
-            bffRes.error ||
-            `Credenciais ${provider} invalidas. Verifique os campos ou ative o Ambiente Demonstrativo.`,
+          error: bffRes.error || `Credenciais ${provider} invalidas.`,
         };
       }
 
-      let bioSuccess = false;
       if (enableBiometrics) {
         try {
           const auth = await Keychain.getGenericPassword({
             service: BIOMETRIC_GATE_SERVICE,
             authenticationPrompt: {
-              title: `Ativar Biometria (${provider})`,
-              subtitle: 'Proteção adicional no dispositivo',
-              description: `Confirme sua digital para proteger o acesso à conta ${provider}`,
+              title: `Biometria (${provider})`,
+              subtitle: 'CloudWatch',
+              description: `Confirmar digital para ${provider}`,
               cancel: 'Cancelar',
             },
           });
-          bioSuccess = Boolean(auth && auth.username);
+          if (auth && auth.username) {
+            await toggleBiometrics(provider, true).catch(() => {});
+          }
         } catch {
-          bioSuccess = false;
+          // ignora erro biometrico opcional
         }
       }
 
-      const savedAcc = bffRes.data?.account;
-      const resolvedMode: 'USER_API_KEY' | 'DEMO' =
-        bffRes.data?.mode || (connectMode === 'DEMO' ? 'DEMO' : 'USER_API_KEY');
-      const accountIdentifier =
-        savedAcc?.accountIdentifier ||
-        (provider === 'AWS'
-          ? connectMode === 'DEMO'
-            ? `AWS Demo (${defaultRegion})`
-            : credentials.accessKeyId || 'AWS EC2'
-          : connectMode === 'DEMO'
-            ? `${credentials.projectId || 'cloudwatch-gcp-prd'} (Demo)`
-            : credentials.projectId || 'Google Cloud');
-
-      const updated: Record<SupportedCloud, CloudCredentialConfig> = {
-        ...cloudAccounts,
-        [provider]: {
-          id: savedAcc?.id || `acc-${provider.toLowerCase()}-${Date.now().toString(36)}`,
-          provider,
-          isConfigured: true,
-          biometricsEnabled: bioSuccess,
-          accountIdentifier,
-          tenancyName:
-            savedAcc?.tenancyName ||
-            (provider === 'AWS'
-              ? `AWS EC2 (${defaultRegion})`
-              : `Google Cloud (${accountIdentifier})`),
-          region: savedAcc?.region || defaultRegion,
-          subscribedRegions: [savedAcc?.region || defaultRegion],
-          permissionStatus: 'OK',
-          authMode: resolvedMode,
-          credentials: {},
-          lastSyncedAt: new Date().toISOString(),
-        },
-      };
-
-      setCloudAccounts(updated);
       if (masterUser?.id) {
-        await AsyncStorage.setItem(
-          getCloudAccountsStorageKey(masterUser.id),
-          JSON.stringify(updated)
-        ).catch(() => {});
+        await loadAccountsForUser(masterUser.id);
       }
 
       LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);

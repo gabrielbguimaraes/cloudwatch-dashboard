@@ -1,7 +1,6 @@
 /**
- * CloudWatch Dashboard - Servico de Exportacao Executiva em PDF e CSV (US08 & US18)
+ * CloudWatch Dashboard - Servico de Exportacao Executiva em PDF
  * Renderiza relatorios individuais e consolidados Multi-Cloud em formato A4 nativo (.pdf)
- * e exporta planilhas de auditoria (.csv UTF-8) via FileProvider do Android.
  * Politica Visual: ZERO emojis.
  */
 
@@ -110,35 +109,6 @@ export const generateExecutiveReportHtml = (
   `.trim();
 };
 
-function escapeCsvCell(value: unknown): string {
-  const raw = String(value ?? '').replace(/\r?\n/g, ' ').trim();
-  if (raw.includes(',') || raw.includes('"') || raw.includes(';')) {
-    return `"${raw.replace(/"/g, '""')}"`;
-  }
-  return raw;
-}
-
-/**
- * US18 - Gera conteudo CSV UTF-8 padronizado com o cabecalho exigido:
- * timestamp,provider,instance_name,instance_id,action,status,trace_id,details
- */
-export function buildAuditLogsCsvContent(rows: ConsolidatedReportAuditRow[]): string {
-  const header = 'timestamp,provider,instance_name,instance_id,action,status,trace_id,details';
-  const lines = rows.map((r) =>
-    [
-      escapeCsvCell(r.timestamp),
-      escapeCsvCell(r.provider),
-      escapeCsvCell(r.instanceName),
-      escapeCsvCell(r.instanceId || ''),
-      escapeCsvCell(r.action),
-      escapeCsvCell(r.status),
-      escapeCsvCell(r.traceId),
-      escapeCsvCell(r.details || ''),
-    ].join(',')
-  );
-  return [header, ...lines].join('\n');
-}
-
 export const printToFileAsync = async (options: PrintOptions): Promise<PrintResult> => {
   const { PdfPrintModule } = NativeModules;
 
@@ -174,27 +144,6 @@ export const printConsolidatedMultiCloudReportAsync = async (
   });
 };
 
-export const exportAuditLogsCsvAsync = async (
-  rows: ConsolidatedReportAuditRow[],
-  title = 'Trilha de Auditoria CloudWatch (CSV)'
-): Promise<PrintResult> => {
-  const csvContent = buildAuditLogsCsvContent(rows);
-  const fileName = `CloudWatch_Auditoria_${Date.now()}.csv`;
-  const { PdfPrintModule } = NativeModules;
-
-  if (PdfPrintModule && typeof PdfPrintModule.exportAndShareCsvAsync === 'function') {
-    return await PdfPrintModule.exportAndShareCsvAsync(fileName, csvContent, title);
-  }
-
-  await Share.share({
-    title,
-    message: csvContent,
-  });
-  return {
-    uri: `file:///data/user/0/com.cloudwatchdashboard/cache/${fileName}`,
-  };
-};
-
 export const sharePdfAsync = async (
   uriOrPath: string,
   title = 'Relatorio de Telemetria e SLA'
@@ -221,8 +170,6 @@ export const sharePdfAsync = async (
 export const Print = {
   printToFileAsync,
   printConsolidatedMultiCloudReportAsync,
-  exportAuditLogsCsvAsync,
-  buildAuditLogsCsvContent,
   sharePdfAsync,
   generateExecutiveReportHtml,
 };

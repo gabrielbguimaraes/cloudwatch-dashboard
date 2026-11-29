@@ -176,12 +176,7 @@ export const AlertsScreen: React.FC = () => {
       >
         <View style={styles.header}>
           <View style={styles.headerTopRow}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.headerTitle}>Alertas Inteligentes</Text>
-              <Text style={styles.headerSubtitle}>
-                Monitoramento continuo de SLA (60s) e notificacoes nativas Android
-              </Text>
-            </View>
+            <Text style={styles.headerTitle}>Alertas</Text>
             <View style={styles.unreadBadge}>
               <Text style={styles.unreadBadgeText}>{unreadCount} PENDENTES</Text>
             </View>
@@ -198,24 +193,23 @@ export const AlertsScreen: React.FC = () => {
             ) : (
               <>
                 <BellIcon size={16} color="#FFFFFF" focused />
-                <Text style={styles.testAlertBtnText}>Testar Notificacao Critica</Text>
+                <Text style={styles.testAlertBtnText}>Testar alerta</Text>
               </>
             )}
           </TouchableOpacity>
         </View>
 
-        {/* CONFIGURACAO DE LIMIARES */}
+        {/* REGRAS */}
         <View style={styles.card}>
           <View style={styles.cardHeaderRow}>
             <ActivityPulseIcon size={15} color="#93C5FD" />
-            <Text style={styles.sectionTag}>REGRAS E LIMIARES DE DISPARO</Text>
+            <Text style={styles.sectionTag}>REGRAS</Text>
           </View>
 
           {/* Regra CPU */}
           <View style={styles.ruleRow}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.ruleTitle}>Sobrecarga de CPU</Text>
-              <Text style={styles.ruleSub}>Dispara alerta quando CPU igual ou acima do limite</Text>
+              <Text style={styles.ruleTitle}>CPU</Text>
             </View>
             <View style={styles.stepperGroup}>
               <TouchableOpacity
@@ -243,8 +237,7 @@ export const AlertsScreen: React.FC = () => {
           {/* Regra Memoria */}
           <View style={styles.ruleRow}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.ruleTitle}>Pressao de Memoria RAM</Text>
-              <Text style={styles.ruleSub}>Dispara alerta quando RAM igual ou acima do limite</Text>
+              <Text style={styles.ruleTitle}>RAM</Text>
             </View>
             <View style={styles.stepperGroup}>
               <TouchableOpacity
@@ -269,11 +262,10 @@ export const AlertsScreen: React.FC = () => {
             />
           </View>
 
-          {/* Regra Queda de Instancia */}
+          {/* Regra Offline */}
           <View style={[styles.ruleRow, { borderBottomWidth: 0, paddingBottom: 4 }]}>
             <View style={{ flex: 1 }}>
-              <Text style={styles.ruleTitle}>Indisponibilidade / Queda (STOPPED)</Text>
-              <Text style={styles.ruleSub}>Notifica imediatamente se uma VM ficar offline</Text>
+              <Text style={styles.ruleTitle}>Offline</Text>
             </View>
             <Switch
               value={statusEnabled}
@@ -292,27 +284,22 @@ export const AlertsScreen: React.FC = () => {
             {isSavingRules ? (
               <ActivityIndicator size="small" color="#E2E8F0" />
             ) : (
-              <Text style={styles.saveRulesText}>Salvar Limiares de Monitoramento</Text>
+              <Text style={styles.saveRulesText}>Salvar</Text>
             )}
           </TouchableOpacity>
         </View>
 
-        {/* LISTA DE EVENTOS DE ALERTA */}
+        {/* HISTORICO */}
         <View style={styles.card}>
-          <Text style={styles.sectionTag}>HISTORICO DE EVENTOS E INCIDENTES</Text>
+          <Text style={styles.sectionTag}>HISTORICO</Text>
 
           {isLoading ? (
             <View style={styles.emptyBox}>
               <ActivityIndicator size="small" color="#93C5FD" />
-              <Text style={styles.emptyText}>Sincronizando central de alertas...</Text>
             </View>
           ) : alerts.length === 0 ? (
             <View style={styles.emptyBox}>
-              <Text style={styles.emptyTitle}>Nenhum incidente registrado</Text>
-              <Text style={styles.emptyText}>
-                Todas as instancias monitoradas operam dentro dos parametros configurados. Use o
-                botao acima para validar a notificacao nativa no aparelho.
-              </Text>
+              <Text style={styles.emptyText}>Nenhum alerta.</Text>
             </View>
           ) : (
             alerts.map((item) => {
@@ -355,11 +342,11 @@ export const AlertsScreen: React.FC = () => {
 
                   <View style={styles.alertFooterRow}>
                     <Text style={styles.instanceMono} numberOfLines={1}>
-                      {item.instanceName || item.instanceId || 'Host Multi-Cloud'}
+                      {item.instanceName || item.instanceId || '-'}
                     </Text>
                     {item.acknowledged ? (
                       <View style={styles.ackDoneTag}>
-                        <Text style={styles.ackDoneText}>RECONHECIDO</Text>
+                        <Text style={styles.ackDoneText}>OK</Text>
                       </View>
                     ) : (
                       <TouchableOpacity
@@ -367,7 +354,7 @@ export const AlertsScreen: React.FC = () => {
                         onPress={() => handleAcknowledge(item)}
                         activeOpacity={0.8}
                       >
-                        <Text style={styles.ackBtnText}>Reconhecer</Text>
+                        <Text style={styles.ackBtnText}>Confirmar</Text>
                       </TouchableOpacity>
                     )}
                   </View>

@@ -22,7 +22,7 @@ export interface CloudCredentialConfig {
   region: string;
   subscribedRegions?: string[];
   permissionStatus?: 'OK' | 'NO_PERMISSION' | 'UNKNOWN';
-  authMode?: 'USER_API_KEY' | 'INSTANCE_PRINCIPAL' | 'DEMO';
+  authMode?: 'USER_API_KEY' | 'INSTANCE_PRINCIPAL';
   credentials: Record<string, string>;
   lastSyncedAt?: string;
 }

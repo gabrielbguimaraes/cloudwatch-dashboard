@@ -467,6 +467,8 @@ app.use('/api', (req, res, next) => {
     { method: 'POST', regex: /^\/auth\/2fa\/validate-login\/?$/ },
     { method: 'GET', regex: /^\/oci\/pair\/[A-Za-z0-9]{6,24}\/script\/?$/ },
     { method: 'POST', regex: /^\/oci\/pair\/[A-Za-z0-9]{6,24}\/?$/ },
+    { method: 'POST', regex: /^\/aws\/pair\/[A-Za-z0-9]{6,24}\/?$/ },
+    { method: 'POST', regex: /^\/gcp\/pair\/[A-Za-z0-9]{6,24}\/?$/ },
   ];
 
   const isPublic = publicApiRoutes.some(
@@ -555,6 +557,7 @@ async function initDatabase() {
         id VARCHAR(64) PRIMARY KEY,
         user_id VARCHAR(64) NOT NULL REFERENCES master_users(id) ON DELETE CASCADE,
         code_hash VARCHAR(128) UNIQUE NOT NULL,
+        provider VARCHAR(16) NOT NULL DEFAULT 'OCI',
         status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
         account_id VARCHAR(64),
         tenancy_name VARCHAR(255),
@@ -567,6 +570,9 @@ async function initDatabase() {
         used_at TIMESTAMP WITH TIME ZONE,
         created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
       );
+
+      ALTER TABLE oci_pairing_sessions
+        ADD COLUMN IF NOT EXISTS provider VARCHAR(16) NOT NULL DEFAULT 'OCI';
 
       CREATE INDEX IF NOT EXISTS idx_oci_pairing_user_id ON oci_pairing_sessions(user_id);
       CREATE INDEX IF NOT EXISTS idx_oci_pairing_code_hash ON oci_pairing_sessions(code_hash);
@@ -1487,9 +1493,9 @@ app.post('/api/auth/2fa/setup', requireAuth, async (req, res) => {
     }
 
     const user = userRes.rows[0];
+    const accountName = user.username || user.email || 'user';
     const secret = totpService.generateTotpSecret();
-    const otpauthUrl = totpService.buildOtpAuthUri(user.username || user.email, secret, 'CloudWatch');
-    const qrCodeDataUrl = await totpService.generateQrCodeDataUrl(otpauthUrl);
+    const otpauthUrl = totpService.buildOtpAuthUri(accountName, secret, 'CloudWatch');
     const encryptedSecret = encryptCredentials({ secret });
 
     await pool.query(
@@ -1503,7 +1509,8 @@ app.post('/api/auth/2fa/setup', requireAuth, async (req, res) => {
       success: true,
       secret,
       otpauthUrl,
-      qrCodeDataUrl,
+      accountName,
+      issuer: 'CloudWatch',
     });
   } catch (err) {
     console.error('[BFF 2FA] Erro em /setup:', err.message);
@@ -3668,11 +3675,648 @@ app.post('/api/telemetry/ssh-exec', requireAuth, (req, res) => {
 });
 
 // ============================================================================
-// 11. SPRINT 3 — US14 (AWS) & US15 (GCP) MULTI-CLOUD UNIFICADO
+// 11. SPRINT 3 — AWS & GCP MULTI-CLOUD 100% REAL + PAREAMENTO EM 1 COMANDO
 // ============================================================================
+function buildAwsCloudShellPairingScript(publicBaseUrl, code) {
+  const postEndpoint = `${publicBaseUrl}/api/aws/pair/${code}`;
+  return `#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+echo "CloudWatch Dashboard - Conectando AWS"
+
+for cmd in aws curl jq; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Erro: utilitario '$cmd' nao encontrado neste ambiente."
+    exit 1
+  fi
+done
+
+REGION="\${AWS_REGION:-\${AWS_DEFAULT_REGION:-us-east-1}}"
+IAM_USER="cloudwatch-mobile-bff"
+
+if ! aws iam get-user --user-name "$IAM_USER" >/dev/null 2>&1; then
+  aws iam create-user --user-name "$IAM_USER" >/dev/null
+fi
+
+aws iam attach-user-policy --user-name "$IAM_USER" --policy-arn "arn:aws:iam::aws:policy/AmazonEC2FullAccess"
+aws iam attach-user-policy --user-name "$IAM_USER" --policy-arn "arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess"
+
+KEY_JSON="$(aws iam create-access-key --user-name "$IAM_USER" --output json)"
+ACCESS_KEY_ID="$(printf '%s' "$KEY_JSON" | jq -r '.AccessKey.AccessKeyId')"
+SECRET_ACCESS_KEY="$(printf '%s' "$KEY_JSON" | jq -r '.AccessKey.SecretAccessKey')"
+
+RESP_FILE="$(mktemp)"
+trap 'rm -f "$RESP_FILE"' EXIT INT TERM
+
+HTTP_CODE="$(jq -n \\
+  --arg accessKeyId "$ACCESS_KEY_ID" \\
+  --arg secretAccessKey "$SECRET_ACCESS_KEY" \\
+  --arg region "$REGION" \\
+  '{accessKeyId: $accessKeyId, secretAccessKey: $secretAccessKey, region: $region}' | \\
+  curl -sS -o "$RESP_FILE" -w "%{http_code}" \\
+    -X POST "${postEndpoint}" \\
+    -H "Content-Type: application/json" \\
+    --data-binary @-)"
+
+if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "201" ]; then
+  echo "Conectado com sucesso. Volte ao aplicativo."
+  exit 0
+else
+  ERR_MSG="$(jq -r '.error // .message // "Falha ao parear conta AWS."' "$RESP_FILE" 2>/dev/null || cat "$RESP_FILE")"
+  echo "Erro (HTTP $HTTP_CODE): $ERR_MSG"
+  exit 1
+fi
+`;
+}
+
+function buildGcpCloudShellPairingScript(publicBaseUrl, code) {
+  const postEndpoint = `${publicBaseUrl}/api/gcp/pair/${code}`;
+  return `#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+KEY_FILE="/tmp/cw_gcp_$$.json"
+RESP_FILE="/tmp/cw_gcp_resp_$$.json"
+trap 'rm -f /tmp/cw_gcp_$$.json /tmp/cw_gcp_resp_$$.json' EXIT INT TERM
+
+echo "CloudWatch Dashboard - Conectando Google Cloud"
+
+for cmd in gcloud curl jq; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Erro: utilitario '$cmd' nao encontrado neste ambiente."
+    exit 1
+  fi
+done
+
+PROJECT_ID="$(gcloud config get-value project 2>/dev/null || true)"
+if [ -z "$PROJECT_ID" ] || [ "$PROJECT_ID" = "(unset)" ]; then
+  echo "Erro: nenhum projeto ativo no gcloud. Execute: gcloud config set project SEU_PROJETO"
+  exit 1
+fi
+
+ZONE="$(gcloud config get-value compute/zone 2>/dev/null || echo "southamerica-east1-b")"
+if [ -z "$ZONE" ] || [ "$ZONE" = "(unset)" ]; then
+  ZONE="southamerica-east1-b"
+fi
+
+SA_NAME="cloudwatch-bff"
+SA_EMAIL="\${SA_NAME}@\${PROJECT_ID}.iam.gserviceaccount.com"
+
+gcloud services enable compute.googleapis.com monitoring.googleapis.com --project="$PROJECT_ID" --quiet
+
+if ! gcloud iam service-accounts describe "$SA_EMAIL" --project="$PROJECT_ID" >/dev/null 2>&1; then
+  gcloud iam service-accounts create "$SA_NAME" --display-name="CloudWatch Mobile BFF" --project="$PROJECT_ID" --quiet
+fi
+
+gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:$SA_EMAIL" --role="roles/compute.instanceAdmin.v1" --quiet >/dev/null
+gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:$SA_EMAIL" --role="roles/monitoring.viewer" --quiet >/dev/null
+
+gcloud iam service-accounts keys create "$KEY_FILE" --iam-account="$SA_EMAIL" --project="$PROJECT_ID" --quiet
+
+HTTP_CODE="$(jq -n \\
+  --arg projectId "$PROJECT_ID" \\
+  --arg zone "$ZONE" \\
+  --rawfile serviceAccountJson "$KEY_FILE" \\
+  '{projectId: $projectId, zone: $zone, serviceAccountJson: $serviceAccountJson}' | \\
+  curl -sS -o "$RESP_FILE" -w "%{http_code}" \\
+    -X POST "${postEndpoint}" \\
+    -H "Content-Type: application/json" \\
+    --data-binary @-)"
+
+if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "201" ]; then
+  echo "Conectado com sucesso. Volte ao aplicativo."
+  exit 0
+else
+  ERR_MSG="$(jq -r '.error // .message // "Falha ao parear projeto GCP."' "$RESP_FILE" 2>/dev/null || cat "$RESP_FILE")"
+  echo "Erro (HTTP $HTTP_CODE): $ERR_MSG"
+  exit 1
+fi
+`;
+}
+
+async function consumeOneTimePairingCode(rawCode, expectedProvider) {
+  if (!/^[A-Za-z0-9]{12}$/.test(rawCode)) {
+    return {
+      ok: false,
+      statusCode: 404,
+      code: 'INVALID_PAIRING_CODE',
+      error: 'Codigo de pareamento invalido.',
+    };
+  }
+
+  const codeHash = hashTokenSha256(rawCode);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const sessionRes = await client.query(
+      `SELECT id, user_id, provider, status, expires_at, used_at
+       FROM oci_pairing_sessions
+       WHERE code_hash = $1
+       FOR UPDATE;`,
+      [codeHash]
+    );
+
+    if (sessionRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return {
+        ok: false,
+        statusCode: 404,
+        code: 'INVALID_PAIRING_CODE',
+        error: 'Codigo de pareamento invalido ou inexistente.',
+      };
+    }
+
+    const row = sessionRes.rows[0];
+    if ((row.provider || 'OCI') !== expectedProvider) {
+      await client.query('ROLLBACK');
+      return {
+        ok: false,
+        statusCode: 404,
+        code: 'INVALID_PAIRING_CODE',
+        error: 'Codigo de pareamento nao pertence a este provedor.',
+      };
+    }
+
+    if (row.used_at !== null || row.status !== 'PENDING') {
+      await client.query('ROLLBACK');
+      return {
+        ok: false,
+        statusCode: 409,
+        code: 'PAIRING_CODE_ALREADY_USED',
+        error: 'Codigo ja utilizado. Gere um novo comando no aplicativo.',
+      };
+    }
+
+    if (new Date(row.expires_at).getTime() <= Date.now()) {
+      await client.query("UPDATE oci_pairing_sessions SET status = 'EXPIRED' WHERE id = $1;", [row.id]);
+      await client.query('COMMIT');
+      return {
+        ok: false,
+        statusCode: 410,
+        code: 'PAIRING_CODE_EXPIRED',
+        error: 'Codigo expirado (10 minutos). Gere um novo comando no aplicativo.',
+      };
+    }
+
+    await client.query('UPDATE oci_pairing_sessions SET used_at = NOW() WHERE id = $1;', [row.id]);
+    await client.query('COMMIT');
+    return { ok: true, session: row };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+app.post('/api/aws/pairing', requireAuth, pairingRateLimiter, async (req, res) => {
+  let publicBaseUrl;
+  try {
+    publicBaseUrl = getValidatedPublicBaseUrl();
+  } catch (cfgErr) {
+    return res.status(400).json({
+      success: false,
+      code: cfgErr.code || 'PUBLIC_BASE_URL_ERROR',
+      error: cfgErr.message,
+    });
+  }
+
+  try {
+    const sessionId = `pair-aws-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+    const rawCode = generateSecurePairingCode(12);
+    const codeHash = hashTokenSha256(rawCode);
+    const expiresAt = new Date(Date.now() + PAIRING_TTL_MS);
+    const ttlSeconds = Math.floor(PAIRING_TTL_MS / 1000);
+
+    await pool.query(
+      `INSERT INTO oci_pairing_sessions (id, user_id, code_hash, provider, status, expires_at, created_at)
+       VALUES ($1, $2, $3, 'AWS', 'PENDING', $4, NOW());`,
+      [sessionId, req.user.id, codeHash, expiresAt]
+    );
+
+    return res.status(201).json({
+      success: true,
+      id: sessionId,
+      sessionId,
+      code: rawCode,
+      expiresAt: expiresAt.toISOString(),
+      ttlSeconds,
+      expiresInSeconds: ttlSeconds,
+      command: `curl -fsSL ${publicBaseUrl}/p/aws/${rawCode} | bash`,
+    });
+  } catch (err) {
+    console.error('[BFF AWS Pairing] Erro ao criar sessao:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao gerar comando AWS.',
+    });
+  }
+});
+
+app.get('/p/aws/:code', pairingRateLimiter, async (req, res) => {
+  res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+
+  let publicBaseUrl;
+  try {
+    publicBaseUrl = getValidatedPublicBaseUrl();
+  } catch (cfgErr) {
+    return res.status(400).send(`# Erro: ${cfgErr.message}\n`);
+  }
+
+  const rawCode = String(req.params.code || '').trim();
+  if (!/^[A-Za-z0-9]{12}$/.test(rawCode)) {
+    return res.status(404).send('# Codigo invalido.\n');
+  }
+
+  try {
+    const codeHash = hashTokenSha256(rawCode);
+    const result = await pool.query(
+      `SELECT id, provider, status, expires_at, used_at
+       FROM oci_pairing_sessions
+       WHERE code_hash = $1
+       LIMIT 1;`,
+      [codeHash]
+    );
+    if (result.rows.length === 0 || (result.rows[0].provider || 'OCI') !== 'AWS') {
+      return res.status(404).send('# Codigo nao encontrado.\n');
+    }
+    const session = result.rows[0];
+    if (session.used_at !== null || session.status !== 'PENDING') {
+      return res.status(410).send('# Codigo ja utilizado.\n');
+    }
+    if (new Date(session.expires_at).getTime() <= Date.now()) {
+      await pool.query("UPDATE oci_pairing_sessions SET status = 'EXPIRED' WHERE id = $1;", [session.id]).catch(() => {});
+      return res.status(410).send('# Codigo expirado.\n');
+    }
+    return res.status(200).send(buildAwsCloudShellPairingScript(publicBaseUrl, rawCode));
+  } catch (_err) {
+    return res.status(500).send('# Erro interno ao carregar script AWS.\n');
+  }
+});
+
+app.post('/api/aws/pair/:code', pairingRateLimiter, async (req, res) => {
+  try {
+    getValidatedPublicBaseUrl();
+  } catch (cfgErr) {
+    return res.status(400).json({
+      success: false,
+      code: cfgErr.code || 'HTTPS_REQUIRED_FOR_PAIRING',
+      error: cfgErr.message,
+    });
+  }
+
+  let consumed;
+  try {
+    consumed = await consumeOneTimePairingCode(String(req.params.code || '').trim(), 'AWS');
+  } catch (_txErr) {
+    return res.status(500).json({ success: false, error: 'Falha ao validar codigo AWS.' });
+  }
+
+  if (!consumed.ok) {
+    return res.status(consumed.statusCode).json({
+      success: false,
+      code: consumed.code,
+      error: consumed.error,
+    });
+  }
+
+  const pairingSession = consumed.session;
+  const payload = { ...(req.body || {}) };
+  if (req.body && typeof req.body === 'object') {
+    req.body.secretAccessKey = '';
+  }
+
+  try {
+    const saved = await awsService.saveAwsAccountForUser(pairingSession.user_id, payload);
+    payload.secretAccessKey = '';
+
+    await pool.query(
+      `UPDATE oci_pairing_sessions
+       SET status = 'COMPLETED',
+           account_id = $1,
+           tenancy_name = $2,
+           region = $3,
+           instance_count = $4,
+           permission_status = 'OK'
+       WHERE id = $5;`,
+      [
+        saved.account.id,
+        saved.account.tenancy_name,
+        saved.region,
+        saved.instanceCount || 0,
+        pairingSession.id,
+      ]
+    );
+
+    await recordAuditLog({
+      userId: pairingSession.user_id,
+      provider: 'AWS',
+      instanceId: saved.account.id,
+      instanceName: saved.account.tenancy_name || `AWS (${saved.region})`,
+      action: 'CONNECT_CLOUD',
+      status: 'SUCCESS',
+      details: `Conta AWS conectada via Cloud Shell (${saved.region}).`,
+      traceId: req.traceId,
+    });
+
+    return res.status(200).json({
+      success: true,
+      account: serializeAccountRow(saved.account),
+      region: saved.region,
+      instanceCount: saved.instanceCount || 0,
+      message: 'Conta AWS conectada com sucesso.',
+    });
+  } catch (err) {
+    payload.secretAccessKey = '';
+    await pool
+      .query(
+        `UPDATE oci_pairing_sessions
+         SET status = 'FAILED',
+             error_code = $1,
+             error_message = $2
+         WHERE id = $3;`,
+        [err.code || 'AWS_INVALID_CREDENTIALS', err.message || 'Falha ao validar AWS.', pairingSession.id]
+      )
+      .catch(() => {});
+
+    return res.status(err.statusCode || 400).json({
+      success: false,
+      code: err.code || 'AWS_CONNECT_ERROR',
+      error: err.message || 'Credenciais AWS invalidas.',
+    });
+  }
+});
+
+app.get('/api/aws/pairing/:id/status', requireAuth, async (req, res) => {
+  const sessionId = String(req.params.id || '').trim();
+  try {
+    const result = await pool.query(
+      `SELECT id, user_id, provider, status, account_id, tenancy_name, region,
+              instance_count, error_code, error_message, expires_at
+       FROM oci_pairing_sessions
+       WHERE id = $1 AND user_id = $2 AND provider = 'AWS'
+       LIMIT 1;`,
+      [sessionId, req.user.id]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Sessao nao encontrada.' });
+    }
+
+    const row = result.rows[0];
+    let currentStatus = row.status;
+    if (currentStatus === 'PENDING' && new Date(row.expires_at).getTime() <= Date.now()) {
+      currentStatus = 'EXPIRED';
+      await pool.query("UPDATE oci_pairing_sessions SET status = 'EXPIRED' WHERE id = $1;", [row.id]).catch(() => {});
+    }
+
+    return res.json({
+      success: true,
+      id: row.id,
+      status: currentStatus,
+      completed: currentStatus === 'COMPLETED' || currentStatus === 'CONNECTED',
+      accountId: row.account_id || null,
+      tenancyName: row.tenancy_name || null,
+      region: row.region || null,
+      instanceCount: typeof row.instance_count === 'number' ? row.instance_count : null,
+      errorCode: currentStatus === 'EXPIRED' ? 'PAIRING_CODE_EXPIRED' : row.error_code || null,
+      errorMessage:
+        currentStatus === 'EXPIRED' ? 'Comando expirado. Gere um novo.' : row.error_message || null,
+      expiresAt: row.expires_at instanceof Date ? row.expires_at.toISOString() : row.expires_at,
+    });
+  } catch (_err) {
+    return res.status(500).json({ success: false, error: 'Falha ao consultar status AWS.' });
+  }
+});
+
+app.post('/api/gcp/pairing', requireAuth, pairingRateLimiter, async (req, res) => {
+  let publicBaseUrl;
+  try {
+    publicBaseUrl = getValidatedPublicBaseUrl();
+  } catch (cfgErr) {
+    return res.status(400).json({
+      success: false,
+      code: cfgErr.code || 'PUBLIC_BASE_URL_ERROR',
+      error: cfgErr.message,
+    });
+  }
+
+  try {
+    const sessionId = `pair-gcp-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+    const rawCode = generateSecurePairingCode(12);
+    const codeHash = hashTokenSha256(rawCode);
+    const expiresAt = new Date(Date.now() + PAIRING_TTL_MS);
+    const ttlSeconds = Math.floor(PAIRING_TTL_MS / 1000);
+
+    await pool.query(
+      `INSERT INTO oci_pairing_sessions (id, user_id, code_hash, provider, status, expires_at, created_at)
+       VALUES ($1, $2, $3, 'GCP', 'PENDING', $4, NOW());`,
+      [sessionId, req.user.id, codeHash, expiresAt]
+    );
+
+    return res.status(201).json({
+      success: true,
+      id: sessionId,
+      sessionId,
+      code: rawCode,
+      expiresAt: expiresAt.toISOString(),
+      ttlSeconds,
+      expiresInSeconds: ttlSeconds,
+      command: `curl -fsSL ${publicBaseUrl}/p/gcp/${rawCode} | bash`,
+    });
+  } catch (err) {
+    console.error('[BFF GCP Pairing] Erro ao criar sessao:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao gerar comando GCP.',
+    });
+  }
+});
+
+app.get('/p/gcp/:code', pairingRateLimiter, async (req, res) => {
+  res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+
+  let publicBaseUrl;
+  try {
+    publicBaseUrl = getValidatedPublicBaseUrl();
+  } catch (cfgErr) {
+    return res.status(400).send(`# Erro: ${cfgErr.message}\n`);
+  }
+
+  const rawCode = String(req.params.code || '').trim();
+  if (!/^[A-Za-z0-9]{12}$/.test(rawCode)) {
+    return res.status(404).send('# Codigo invalido.\n');
+  }
+
+  try {
+    const codeHash = hashTokenSha256(rawCode);
+    const result = await pool.query(
+      `SELECT id, provider, status, expires_at, used_at
+       FROM oci_pairing_sessions
+       WHERE code_hash = $1
+       LIMIT 1;`,
+      [codeHash]
+    );
+    if (result.rows.length === 0 || (result.rows[0].provider || 'OCI') !== 'GCP') {
+      return res.status(404).send('# Codigo nao encontrado.\n');
+    }
+    const session = result.rows[0];
+    if (session.used_at !== null || session.status !== 'PENDING') {
+      return res.status(410).send('# Codigo ja utilizado.\n');
+    }
+    if (new Date(session.expires_at).getTime() <= Date.now()) {
+      await pool.query("UPDATE oci_pairing_sessions SET status = 'EXPIRED' WHERE id = $1;", [session.id]).catch(() => {});
+      return res.status(410).send('# Codigo expirado.\n');
+    }
+    return res.status(200).send(buildGcpCloudShellPairingScript(publicBaseUrl, rawCode));
+  } catch (_err) {
+    return res.status(500).send('# Erro interno ao carregar script GCP.\n');
+  }
+});
+
+app.post('/api/gcp/pair/:code', pairingRateLimiter, async (req, res) => {
+  try {
+    getValidatedPublicBaseUrl();
+  } catch (cfgErr) {
+    return res.status(400).json({
+      success: false,
+      code: cfgErr.code || 'HTTPS_REQUIRED_FOR_PAIRING',
+      error: cfgErr.message,
+    });
+  }
+
+  let consumed;
+  try {
+    consumed = await consumeOneTimePairingCode(String(req.params.code || '').trim(), 'GCP');
+  } catch (_txErr) {
+    return res.status(500).json({ success: false, error: 'Falha ao validar codigo GCP.' });
+  }
+
+  if (!consumed.ok) {
+    return res.status(consumed.statusCode).json({
+      success: false,
+      code: consumed.code,
+      error: consumed.error,
+    });
+  }
+
+  const pairingSession = consumed.session;
+  const payload = { ...(req.body || {}) };
+  if (req.body && typeof req.body === 'object') {
+    req.body.serviceAccountJson = '';
+  }
+
+  try {
+    const saved = await gcpService.saveGcpAccountForUser(pairingSession.user_id, payload);
+    payload.serviceAccountJson = '';
+
+    await pool.query(
+      `UPDATE oci_pairing_sessions
+       SET status = 'COMPLETED',
+           account_id = $1,
+           tenancy_name = $2,
+           region = $3,
+           instance_count = $4,
+           permission_status = 'OK'
+       WHERE id = $5;`,
+      [
+        saved.account.id,
+        saved.projectId,
+        saved.zone,
+        saved.instanceCount || 0,
+        pairingSession.id,
+      ]
+    );
+
+    await recordAuditLog({
+      userId: pairingSession.user_id,
+      provider: 'GCP',
+      instanceId: saved.account.id,
+      instanceName: `${saved.projectId} (${saved.zone})`,
+      action: 'CONNECT_CLOUD',
+      status: 'SUCCESS',
+      details: `Projeto GCP ${saved.projectId} conectado via Cloud Shell (${saved.zone}).`,
+      traceId: req.traceId,
+    });
+
+    return res.status(200).json({
+      success: true,
+      account: serializeAccountRow(saved.account),
+      projectId: saved.projectId,
+      zone: saved.zone,
+      instanceCount: saved.instanceCount || 0,
+      message: 'Projeto GCP conectado com sucesso.',
+    });
+  } catch (err) {
+    payload.serviceAccountJson = '';
+    await pool
+      .query(
+        `UPDATE oci_pairing_sessions
+         SET status = 'FAILED',
+             error_code = $1,
+             error_message = $2
+         WHERE id = $3;`,
+        [err.code || 'GCP_INVALID_CREDENTIALS', err.message || 'Falha ao validar GCP.', pairingSession.id]
+      )
+      .catch(() => {});
+
+    return res.status(err.statusCode || 400).json({
+      success: false,
+      code: err.code || 'GCP_CONNECT_ERROR',
+      error: err.message || 'Credenciais GCP invalidas.',
+    });
+  }
+});
+
+app.get('/api/gcp/pairing/:id/status', requireAuth, async (req, res) => {
+  const sessionId = String(req.params.id || '').trim();
+  try {
+    const result = await pool.query(
+      `SELECT id, user_id, provider, status, account_id, tenancy_name, region,
+              instance_count, error_code, error_message, expires_at
+       FROM oci_pairing_sessions
+       WHERE id = $1 AND user_id = $2 AND provider = 'GCP'
+       LIMIT 1;`,
+      [sessionId, req.user.id]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Sessao nao encontrada.' });
+    }
+
+    const row = result.rows[0];
+    let currentStatus = row.status;
+    if (currentStatus === 'PENDING' && new Date(row.expires_at).getTime() <= Date.now()) {
+      currentStatus = 'EXPIRED';
+      await pool.query("UPDATE oci_pairing_sessions SET status = 'EXPIRED' WHERE id = $1;", [row.id]).catch(() => {});
+    }
+
+    return res.json({
+      success: true,
+      id: row.id,
+      status: currentStatus,
+      completed: currentStatus === 'COMPLETED' || currentStatus === 'CONNECTED',
+      accountId: row.account_id || null,
+      tenancyName: row.tenancy_name || null,
+      region: row.region || null,
+      instanceCount: typeof row.instance_count === 'number' ? row.instance_count : null,
+      errorCode: currentStatus === 'EXPIRED' ? 'PAIRING_CODE_EXPIRED' : row.error_code || null,
+      errorMessage:
+        currentStatus === 'EXPIRED' ? 'Comando expirado. Gere um novo.' : row.error_message || null,
+      expiresAt: row.expires_at instanceof Date ? row.expires_at.toISOString() : row.expires_at,
+    });
+  } catch (_err) {
+    return res.status(500).json({ success: false, error: 'Falha ao consultar status GCP.' });
+  }
+});
+
 app.post('/api/aws/connect', requireAuth, async (req, res) => {
   try {
     const saved = await awsService.saveAwsAccountForUser(req.user.id, req.body || {});
+    if (req.body && typeof req.body === 'object') req.body.secretAccessKey = '';
     await recordAuditLog({
       userId: req.user.id,
       provider: 'AWS',
@@ -3680,7 +4324,7 @@ app.post('/api/aws/connect', requireAuth, async (req, res) => {
       instanceName: saved.account.tenancy_name || `AWS (${saved.region})`,
       action: 'CONNECT_CLOUD',
       status: 'SUCCESS',
-      details: `Conta AWS conectada na regiao ${saved.region} (modo ${saved.mode}).`,
+      details: `Conta AWS conectada na regiao ${saved.region}.`,
       traceId: req.traceId,
     });
 
@@ -3690,6 +4334,7 @@ app.post('/api/aws/connect', requireAuth, async (req, res) => {
       account: serializeAccountRow(saved.account),
     });
   } catch (err) {
+    if (req.body && typeof req.body === 'object') req.body.secretAccessKey = '';
     await recordAuditLog({
       userId: req.user.id,
       provider: 'AWS',
@@ -3714,16 +4359,9 @@ app.get('/api/aws/instances', requireAuth, async (req, res) => {
       ...result,
     });
   } catch (err) {
-    if (err.code === 'NO_AWS_ACCOUNT') {
-      return res.status(404).json({
-        success: false,
-        code: 'NO_AWS_ACCOUNT',
-        error: err.message,
-        instances: [],
-      });
-    }
-    return res.status(500).json({
+    return res.status(err.statusCode || 502).json({
       success: false,
+      code: err.code || 'AWS_INSTANCES_ERROR',
       error: err.message || 'Falha ao listar instancias AWS EC2.',
       instances: [],
     });
@@ -3742,7 +4380,7 @@ app.get('/api/aws/metrics/:instanceId', requireAuth, async (req, res) => {
       ...result,
     });
   } catch (err) {
-    return res.status(err.statusCode || 500).json({
+    return res.status(err.statusCode || 502).json({
       success: false,
       code: err.code || 'AWS_METRICS_ERROR',
       error: err.message || 'Falha ao obter metricas CloudWatch da AWS.',
@@ -3753,6 +4391,7 @@ app.get('/api/aws/metrics/:instanceId', requireAuth, async (req, res) => {
 app.post('/api/gcp/connect', requireAuth, async (req, res) => {
   try {
     const saved = await gcpService.saveGcpAccountForUser(req.user.id, req.body || {});
+    if (req.body && typeof req.body === 'object') req.body.serviceAccountJson = '';
     await recordAuditLog({
       userId: req.user.id,
       provider: 'GCP',
@@ -3760,7 +4399,7 @@ app.post('/api/gcp/connect', requireAuth, async (req, res) => {
       instanceName: `${saved.projectId} (${saved.zone})`,
       action: 'CONNECT_CLOUD',
       status: 'SUCCESS',
-      details: `Projeto GCP ${saved.projectId} vinculado na zona ${saved.zone} (modo ${saved.mode}).`,
+      details: `Projeto GCP ${saved.projectId} vinculado na zona ${saved.zone}.`,
       traceId: req.traceId,
     });
 
@@ -3770,6 +4409,7 @@ app.post('/api/gcp/connect', requireAuth, async (req, res) => {
       account: serializeAccountRow(saved.account),
     });
   } catch (err) {
+    if (req.body && typeof req.body === 'object') req.body.serviceAccountJson = '';
     await recordAuditLog({
       userId: req.user.id,
       provider: 'GCP',
@@ -3794,16 +4434,9 @@ app.get('/api/gcp/instances', requireAuth, async (req, res) => {
       ...result,
     });
   } catch (err) {
-    if (err.code === 'NO_GCP_ACCOUNT') {
-      return res.status(404).json({
-        success: false,
-        code: 'NO_GCP_ACCOUNT',
-        error: err.message,
-        instances: [],
-      });
-    }
-    return res.status(500).json({
+    return res.status(err.statusCode || 502).json({
       success: false,
+      code: err.code || 'GCP_INSTANCES_ERROR',
       error: err.message || 'Falha ao listar instancias Google Compute Engine.',
       instances: [],
     });
@@ -4481,7 +5114,7 @@ app.get('/api/audit/sla-summary', requireAuth, async (req, res) => {
 });
 
 app.post('/api/audit/export-event', requireAuth, async (req, res) => {
-  const format = String(req.body?.format || 'PDF').toUpperCase() === 'CSV' ? 'CSV' : 'PDF';
+  const format = 'PDF';
   const provider = ['OCI', 'AWS', 'GCP'].includes(String(req.body?.provider || '').toUpperCase())
     ? String(req.body.provider).toUpperCase()
     : 'OCI';

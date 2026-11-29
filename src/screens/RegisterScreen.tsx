@@ -75,20 +75,17 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
               isCircular={false}
             />
           </View>
-          <Text style={styles.title}>Criar Conta no CloudWatch</Text>
-          <Text style={styles.subtitle}>
-            Cada usuário possui sua própria conta isolada e conecta apenas as nuvens que desejar.
-          </Text>
+          <Text style={styles.title}>Criar conta</Text>
         </View>
 
         <View style={styles.card}>
           <View style={styles.inputGroup}>
-            <Text style={styles.label}>NOME DE USUÁRIO</Text>
+            <Text style={styles.label}>USUARIO</Text>
             <TextInput
               style={styles.input}
               value={username}
               onChangeText={setUsername}
-              placeholder="ex: maria.silva"
+              placeholder="seu.usuario"
               placeholderTextColor="#5F6368"
               autoCapitalize="none"
               autoCorrect={false}
@@ -101,7 +98,7 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
               style={styles.input}
               value={email}
               onChangeText={setEmail}
-              placeholder="ex: maria@empresa.com"
+              placeholder="nome@empresa.com"
               placeholderTextColor="#5F6368"
               keyboardType="email-address"
               autoCapitalize="none"
@@ -110,12 +107,12 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
           </View>
 
           <View style={styles.inputGroup}>
-            <Text style={styles.label}>SENHA (MÍN. 6 CARACTERES)</Text>
+            <Text style={styles.label}>SENHA</Text>
             <TextInput
               style={styles.input}
               value={password}
               onChangeText={setPassword}
-              placeholder="Crie uma senha forte"
+              placeholder="Minimo 6 caracteres"
               placeholderTextColor="#5F6368"
               secureTextEntry
             />
@@ -148,7 +145,7 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
             {isSubmitting ? (
               <ActivityIndicator size="small" color="#FFFFFF" />
             ) : (
-              <Text style={styles.submitBtnText}>Criar Conta e Continuar</Text>
+              <Text style={styles.submitBtnText}>Criar conta</Text>
             )}
           </TouchableOpacity>
         </View>
@@ -158,7 +155,7 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
           onPress={() => navigation.navigate('Login')}
           activeOpacity={0.7}
         >
-          <Text style={styles.loginLinkText}>Já possui uma conta? Fazer login</Text>
+          <Text style={styles.loginLinkText}>Ja tenho conta</Text>
         </TouchableOpacity>
       </ScrollView>
     </SafeAreaView>

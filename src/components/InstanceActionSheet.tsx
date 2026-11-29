@@ -1,9 +1,6 @@
 /**
- * InstanceActionSheet - Menu Rápido de Ações da Instância
- * Focado em ações diretas (sem duplicar sondagem de portas ou tabelas extensas já presentes na tela de detalhes):
- *  - Ver Métricas, Portas & Containers
- *  - Abrir Terminal SSH (Modo Bitvise)
- *  - Fixar / Desafixar Instância no Topo
+ * InstanceActionSheet - Menu Rapido da Instancia
+ * Politica Visual: Minimalista, ZERO emojis.
  */
 
 import React from 'react';
@@ -21,7 +18,6 @@ import {
   MetricsIcon,
   TerminalIcon,
   PinIcon,
-  TrashIcon,
 } from './common/AppIcons';
 import { OperationalControlsBar } from './OperationalControlsBar';
 
@@ -33,9 +29,6 @@ interface InstanceActionSheetProps {
   onViewMetrics?: (instance: CloudResource) => void;
   isPinned?: boolean;
   onTogglePin?: (id: string) => void;
-  onRestart?: (id: string) => void;
-  onEdit?: (id: string, newName: string, shape?: string) => void;
-  onDelete?: (id: string) => void;
   onOpenTerminal?: (instance: CloudResource) => void;
 }
 
@@ -48,14 +41,13 @@ export const InstanceActionSheet: React.FC<InstanceActionSheetProps> = ({
   isPinned,
   onTogglePin,
   onOpenTerminal,
-  onDelete,
 }) => {
   if (!instance) return null;
 
   const metadata = (instance.metadata || {}) as Record<string, any>;
   const publicIp: string | null = metadata.publicIp || null;
   const privateIp: string | null = metadata.privateIp || null;
-  const shape: string = metadata.shape || 'VM.Standard.A1.Flex';
+  const shape: string = metadata.shape || '-';
   const ipDisplay = publicIp || privateIp || 'Sem IP';
 
   const handleViewMetrics = () => {
@@ -69,11 +61,9 @@ export const InstanceActionSheet: React.FC<InstanceActionSheetProps> = ({
     if (
       lifecycleState === 'STOPPED' ||
       lifecycleState === 'STOPPING' ||
-      healthStatus === 'OFFLINE'
+      healthStatus === 'OFFLINE' ||
+      healthStatus === 'CRITICAL'
     ) {
-      return NEUTRAL_THEME.statusStopped;
-    }
-    if (healthStatus === 'CRITICAL') {
       return NEUTRAL_THEME.statusStopped;
     }
     if (
@@ -104,14 +94,13 @@ export const InstanceActionSheet: React.FC<InstanceActionSheetProps> = ({
         <View style={styles.sheetContainer} onStartShouldSetResponder={() => true}>
           <View style={styles.grabber} />
 
-          {/* Cabeçalho enxuto da Instância */}
           <View style={styles.sheetHeader}>
             <View style={styles.headerLeft}>
               <Text style={styles.instanceName} numberOfLines={1}>
                 {instance.name}
               </Text>
               <Text style={styles.instanceSub} numberOfLines={1}>
-                {instance.provider} • {instance.region || 'sa-saopaulo-1'} • {shape}
+                {instance.provider} • {instance.region || '-'} • {shape}
               </Text>
               <Text style={styles.instanceIp} numberOfLines={1}>
                 IP: {ipDisplay}
@@ -129,14 +118,12 @@ export const InstanceActionSheet: React.FC<InstanceActionSheetProps> = ({
             </View>
           </View>
 
-          {/* Controles Operacionais de Ciclo de Vida (US16: Iniciar / Reiniciar / Parar) */}
           <OperationalControlsBar
             instance={instance}
             onShowToast={onShowToast}
             compact
           />
 
-          {/* Ações Rápidas */}
           <View style={styles.actionsList}>
             <TouchableOpacity
               style={styles.actionItem}
@@ -147,10 +134,8 @@ export const InstanceActionSheet: React.FC<InstanceActionSheetProps> = ({
                 <MetricsIcon size={18} color="#34D399" />
               </View>
               <View style={styles.actionTextContainer}>
-                <Text style={styles.actionTitle}>Ver Métricas, Portas & Containers</Text>
-                <Text style={styles.actionSubtitle}>
-                  Séries de CPU e RAM, portas TCP, containers Docker e auditoria
-                </Text>
+                <Text style={styles.actionTitle}>Metricas e portas</Text>
+                <Text style={styles.actionSubtitle}>CPU, RAM, TCP e containers</Text>
               </View>
             </TouchableOpacity>
 
@@ -167,10 +152,8 @@ export const InstanceActionSheet: React.FC<InstanceActionSheetProps> = ({
                   <TerminalIcon size={18} color="#38BDF8" />
                 </View>
                 <View style={styles.actionTextContainer}>
-                  <Text style={styles.actionTitle}>Abrir Terminal SSH (Modo Bitvise)</Text>
-                  <Text style={styles.actionSubtitle}>
-                    Executar comandos de diagnóstico remoto ({ipDisplay}:22)
-                  </Text>
+                  <Text style={styles.actionTitle}>Terminal SSH</Text>
+                  <Text style={styles.actionSubtitle}>{ipDisplay}:22</Text>
                 </View>
               </TouchableOpacity>
             )}
@@ -182,8 +165,8 @@ export const InstanceActionSheet: React.FC<InstanceActionSheetProps> = ({
                   onTogglePin(instance.id);
                   onShowToast(
                     isPinned
-                      ? `${instance.name} removida do topo`
-                      : `${instance.name} fixada no topo`
+                      ? `${instance.name} desafixada`
+                      : `${instance.name} fixada`
                   );
                   onClose();
                 }}
@@ -194,36 +177,7 @@ export const InstanceActionSheet: React.FC<InstanceActionSheetProps> = ({
                 </View>
                 <View style={styles.actionTextContainer}>
                   <Text style={styles.actionTitle}>
-                    {isPinned ? 'Desafixar Instância do Topo' : 'Fixar Instância no Topo'}
-                  </Text>
-                  <Text style={styles.actionSubtitle}>
-                    {isPinned
-                      ? 'Remove o destaque desta instância na listagem principal'
-                      : 'Mantém esta instância sempre no topo do painel'}
-                  </Text>
-                </View>
-              </TouchableOpacity>
-            )}
-
-            {onDelete && instance.provider !== 'OCI' && (
-              <TouchableOpacity
-                style={styles.actionItem}
-                onPress={() => {
-                  onDelete(instance.id);
-                  onShowToast(`Instância ${instance.name} removida.`);
-                  onClose();
-                }}
-                activeOpacity={0.75}
-              >
-                <View style={[styles.actionIconBox, { backgroundColor: '#3A1A20' }]}>
-                  <TrashIcon size={17} color="#FB7185" />
-                </View>
-                <View style={styles.actionTextContainer}>
-                  <Text style={[styles.actionTitle, { color: '#FCA5A5' }]}>
-                    Remover Instância ({instance.provider})
-                  </Text>
-                  <Text style={styles.actionSubtitle}>
-                    Remove este nó da visualização {instance.provider}
+                    {isPinned ? 'Desafixar' : 'Fixar no topo'}
                   </Text>
                 </View>
               </TouchableOpacity>
@@ -328,14 +282,13 @@ const styles = StyleSheet.create({
   },
   actionTitle: {
     color: '#E8EAED',
-    fontSize: 13,
+    fontSize: 13.5,
     fontWeight: '700',
   },
   actionSubtitle: {
     color: '#9AA0A6',
     fontSize: 11,
     marginTop: 2,
-    lineHeight: 15,
   },
   cancelBtn: {
     backgroundColor: '#20242C',

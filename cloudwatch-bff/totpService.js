@@ -6,13 +6,6 @@
 
 const crypto = require('crypto');
 
-let QRCodeLib = null;
-try {
-  QRCodeLib = require('qrcode');
-} catch (_err) {
-  QRCodeLib = null;
-}
-
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
 /**
@@ -210,28 +203,6 @@ function verifyAndConsumeBackupCode(hashedList, candidateCode) {
   return { matched: true, remainingHashes };
 }
 
-/**
- * Gera Data URL PNG do QR Code via `qrcode` (se disponivel); caso contrario retorna null
- */
-async function generateQrCodeDataUrl(otpauthUrl) {
-  if (!QRCodeLib || typeof QRCodeLib.toDataURL !== 'function') {
-    return null;
-  }
-  try {
-    return await QRCodeLib.toDataURL(otpauthUrl, {
-      errorCorrectionLevel: 'M',
-      margin: 2,
-      width: 240,
-      color: {
-        dark: '#0F172A',
-        light: '#FFFFFF',
-      },
-    });
-  } catch (_err) {
-    return null;
-  }
-}
-
 module.exports = {
   encodeBase32,
   decodeBase32,
@@ -243,5 +214,4 @@ module.exports = {
   hashBackupCode,
   generateBackupCodes,
   verifyAndConsumeBackupCode,
-  generateQrCodeDataUrl,
 };

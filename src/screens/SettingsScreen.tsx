@@ -55,6 +55,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
     unlinkCloudProvider,
     logoutMaster,
     revokeBiometricsOnDevice,
+    refreshCloudAccounts,
   } = useAuth();
 
   const { refreshMetrics } = useCloud();
@@ -247,56 +248,48 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
   return (
     <SafeAreaView style={styles.safeArea}>
       <ScrollView contentContainerStyle={styles.container} showsVerticalScrollIndicator={false}>
-        {/* Cabeçalho */}
+        {/* Cabecalho */}
         <View style={styles.header}>
-          <Text style={styles.headerTitle}>Conta & Nuvens Conectadas</Text>
-          <Text style={styles.headerSubtitle}>
-            Gerencie sua identidade no aplicativo, suas conexões de nuvem isoladas e o cache local
-          </Text>
+          <Text style={styles.headerTitle}>Conta</Text>
         </View>
 
-        {/* 1. Perfil do Usuário Autenticado */}
+        {/* 1. Perfil */}
         <View style={styles.card}>
           <View style={styles.sectionHeader}>
-            <Text style={styles.sectionTag}>CONTA DO APLICATIVO</Text>
+            <Text style={styles.sectionTag}>PERFIL</Text>
           </View>
 
           <View style={styles.profileRow}>
             <AppImage
               source={require('../assets/avatar.png')}
               fallbackLabel={getUserInitials()}
-              size={56}
+              size={54}
               isCircular={true}
             />
             <View style={styles.profileInfo}>
               <Text style={styles.profileUsername}>
-                {masterUser?.username || 'Usuário Autenticado'}
+                {masterUser?.username || 'Usuario'}
               </Text>
               <Text style={styles.profileEmail}>{masterUser?.email || '—'}</Text>
               <View style={styles.profileMetaRow}>
                 <View style={styles.profileMetaBadge}>
-                  <Text style={styles.profileMetaText}>
-                    Perfil: {masterUser?.role || 'USER'}
-                  </Text>
+                  <Text style={styles.profileMetaText}>{masterUser?.role || 'USER'}</Text>
                 </View>
                 <View style={styles.profileMetaBadge}>
-                  <Text style={styles.profileMetaText}>Desde: {formattedCreatedDate}</Text>
+                  <Text style={styles.profileMetaText}>{formattedCreatedDate}</Text>
                 </View>
               </View>
             </View>
           </View>
         </View>
 
-        {/* 2. Provedores de Nuvem (Independentes por Usuário) */}
+        {/* 2. Nuvens */}
         <View style={styles.card}>
           <View style={styles.sectionHeader}>
-            <Text style={styles.sectionTag}>SUAS CONEXÕES DE NUVEM</Text>
-            <Text style={styles.sectionSubtitle}>
-              Conecte apenas os provedores que utiliza. As credenciais ficam criptografadas com AES-256-GCM exclusivamente na sua conta no BFF.
-            </Text>
+            <Text style={styles.sectionTag}>NUVENS</Text>
           </View>
 
-          {/* ORACLE CLOUD INFRASTRUCTURE (OCI) */}
+          {/* OCI */}
           <View style={styles.cloudRow}>
             <View style={styles.cloudRowTop}>
               <View style={styles.cloudTitleBlock}>
@@ -306,7 +299,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   <Text style={styles.cloudIdText}>
                     {isOciConfigured
                       ? `${maskAccountIdentifier(ociConfig.tenancyName || ociConfig.accountIdentifier)} • ${ociConfig.region}`
-                      : 'Nenhuma tenancy conectada'}
+                      : 'Desconectada'}
                   </Text>
                 </View>
               </View>
@@ -314,7 +307,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
               {isOciConfigured ? (
                 ociConfig.permissionStatus === 'NO_PERMISSION' ? (
                   <View style={styles.statusBadgeWarn}>
-                    <Text style={styles.statusBadgeWarnText}>SEM POLICY IAM</Text>
+                    <Text style={styles.statusBadgeWarnText}>SEM POLICY</Text>
                   </View>
                 ) : (
                   <View
@@ -330,14 +323,13 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                 )
               ) : (
                 <View style={styles.statusBadgeUnlinked}>
-                  <Text style={styles.statusBadgeUnlinkedText}>NÃO CONECTADA</Text>
+                  <Text style={styles.statusBadgeUnlinkedText}>OFFLINE</Text>
                 </View>
               )}
             </View>
 
             {isOciConfigured ? (
               <>
-                {/* Lista de contas OCI caso o usuário tenha conectado uma ou mais tenancies */}
                 {ociAccountsList.length > 0 && (
                   <View style={styles.ociAccountsBox}>
                     {ociAccountsList.map((acc) => {
@@ -351,7 +343,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                             onPress={() => {
                               setActiveOciAccountId(acc.id);
                               setToastMessage(
-                                `Conta OCI ativa: ${acc.tenancyName || acc.region}`
+                                `Conta ativa: ${acc.tenancyName || acc.region}`
                               );
                             }}
                           >
@@ -374,15 +366,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                               <Text style={styles.ociAccountTitle} numberOfLines={1}>
                                 {acc.tenancyName || maskAccountIdentifier(acc.accountIdentifier)}
                               </Text>
-                              <Text style={styles.ociAccountMeta}>
-                                {acc.region} •{' '}
-                                {acc.authMode === 'INSTANCE_PRINCIPAL'
-                                  ? 'Instance Principal (Demo VM)'
-                                  : 'Chave de API Exclusiva'}
-                                {acc.permissionStatus === 'NO_PERMISSION'
-                                  ? ' • Falta Policy de Leitura'
-                                  : ''}
-                              </Text>
+                              <Text style={styles.ociAccountMeta}>{acc.region}</Text>
                             </View>
                           </TouchableOpacity>
 
@@ -396,7 +380,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                               )
                             }
                           >
-                            <Text style={styles.revokeButtonText}>Desconectar OCI</Text>
+                            <Text style={styles.revokeButtonText}>Desconectar</Text>
                           </TouchableOpacity>
                         </View>
                       );
@@ -406,7 +390,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
 
                 <View style={styles.cloudControlsRow}>
                   <View style={styles.biometricSwitchCol}>
-                    <Text style={styles.controlLabel}>Exigir Biometria:</Text>
+                    <Text style={styles.controlLabel}>Biometria</Text>
                     <Switch
                       value={Boolean(ociConfig.biometricsEnabled)}
                       onValueChange={() =>
@@ -423,7 +407,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                       onPress={navigateToOciOnboarding}
                       activeOpacity={0.7}
                     >
-                      <Text style={styles.addAnotherOciText}>+ Outra Conta</Text>
+                      <Text style={styles.addAnotherOciText}>+ Adicionar</Text>
                     </TouchableOpacity>
 
                     {ociAccountsList.length === 0 && (
@@ -433,7 +417,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                         onPress={() => handleDisconnectOci(ociConfig.id)}
                         activeOpacity={0.7}
                       >
-                        <Text style={styles.revokeButtonText}>Desconectar OCI</Text>
+                        <Text style={styles.revokeButtonText}>Desconectar</Text>
                       </TouchableOpacity>
                     )}
                   </View>
@@ -446,7 +430,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   onPress={navigateToOciOnboarding}
                   activeOpacity={0.8}
                 >
-                  <Text style={styles.connectButtonPrimaryText}>Conectar Oracle Cloud</Text>
+                  <Text style={styles.connectButtonPrimaryText}>Conectar</Text>
                 </TouchableOpacity>
               </View>
             )}
@@ -454,7 +438,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
 
           <View style={styles.divider} />
 
-          {/* AMAZON WEB SERVICES (AWS) — US14 */}
+          {/* AWS */}
           <View style={styles.cloudRow}>
             <View style={styles.cloudRowTop}>
               <View style={styles.cloudTitleBlock}>
@@ -463,8 +447,8 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   <Text style={styles.cloudNameText}>{CLOUD_PALETTES.AWS.name}</Text>
                   <Text style={styles.cloudIdText}>
                     {cloudAccounts.AWS?.isConfigured
-                      ? `${maskAccountIdentifier(cloudAccounts.AWS.accountIdentifier)} | ${cloudAccounts.AWS.region}`
-                      : 'Nenhuma conta vinculada'}
+                      ? `${maskAccountIdentifier(cloudAccounts.AWS.accountIdentifier)} • ${cloudAccounts.AWS.region}`
+                      : 'Desconectada'}
                   </Text>
                 </View>
               </View>
@@ -479,12 +463,12 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   ]}
                 >
                   <Text style={[styles.statusBadgeText, { color: CLOUD_PALETTES.AWS.badgeText }]}>
-                    {cloudAccounts.AWS.authMode === 'DEMO' ? 'SIMULADO' : 'CONECTADA'}
+                    CONECTADA
                   </Text>
                 </View>
               ) : (
                 <View style={styles.statusBadgeUnlinked}>
-                  <Text style={styles.statusBadgeUnlinkedText}>NAO CONECTADA</Text>
+                  <Text style={styles.statusBadgeUnlinkedText}>OFFLINE</Text>
                 </View>
               )}
             </View>
@@ -496,10 +480,10 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   onPress={async () => {
                     await unlinkCloudProvider('AWS');
                     await refreshMetrics(true);
-                    setToastMessage('Conta AWS desconectada.');
+                    setToastMessage('AWS desconectada');
                   }}
                 >
-                  <Text style={styles.revokeButtonText}>Desconectar AWS</Text>
+                  <Text style={styles.revokeButtonText}>Desconectar</Text>
                 </TouchableOpacity>
               ) : (
                 <TouchableOpacity
@@ -510,7 +494,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   onPress={() => setConnectModalProvider('AWS')}
                 >
                   <Text style={[styles.connectButtonPrimaryText, { color: '#111827' }]}>
-                    Conectar AWS (Real ou Demo)
+                    Conectar
                   </Text>
                 </TouchableOpacity>
               )}
@@ -519,7 +503,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
 
           <View style={styles.divider} />
 
-          {/* GOOGLE CLOUD PLATFORM (GCP) — US15 */}
+          {/* GCP */}
           <View style={styles.cloudRow}>
             <View style={styles.cloudRowTop}>
               <View style={styles.cloudTitleBlock}>
@@ -528,8 +512,8 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   <Text style={styles.cloudNameText}>{CLOUD_PALETTES.GCP.name}</Text>
                   <Text style={styles.cloudIdText}>
                     {cloudAccounts.GCP?.isConfigured
-                      ? `${maskAccountIdentifier(cloudAccounts.GCP.accountIdentifier)} | ${cloudAccounts.GCP.region}`
-                      : 'Nenhum projeto vinculado'}
+                      ? `${maskAccountIdentifier(cloudAccounts.GCP.accountIdentifier)} • ${cloudAccounts.GCP.region}`
+                      : 'Desconectada'}
                   </Text>
                 </View>
               </View>
@@ -544,12 +528,12 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   ]}
                 >
                   <Text style={[styles.statusBadgeText, { color: CLOUD_PALETTES.GCP.badgeText }]}>
-                    {cloudAccounts.GCP.authMode === 'DEMO' ? 'SIMULADO' : 'CONECTADA'}
+                    CONECTADA
                   </Text>
                 </View>
               ) : (
                 <View style={styles.statusBadgeUnlinked}>
-                  <Text style={styles.statusBadgeUnlinkedText}>NAO CONECTADA</Text>
+                  <Text style={styles.statusBadgeUnlinkedText}>OFFLINE</Text>
                 </View>
               )}
             </View>
@@ -561,10 +545,10 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   onPress={async () => {
                     await unlinkCloudProvider('GCP');
                     await refreshMetrics(true);
-                    setToastMessage('Projeto GCP desconectado.');
+                    setToastMessage('GCP desconectada');
                   }}
                 >
-                  <Text style={styles.revokeButtonText}>Desconectar GCP</Text>
+                  <Text style={styles.revokeButtonText}>Desconectar</Text>
                 </TouchableOpacity>
               ) : (
                 <TouchableOpacity
@@ -574,21 +558,19 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   ]}
                   onPress={() => setConnectModalProvider('GCP')}
                 >
-                  <Text style={styles.connectButtonPrimaryText}>
-                    Conectar Google Cloud (Real ou Demo)
-                  </Text>
+                  <Text style={styles.connectButtonPrimaryText}>Conectar</Text>
                 </TouchableOpacity>
               )}
             </View>
           </View>
         </View>
 
-        {/* 2.5. Saude do BFF & Telemetria (Observabilidade OpenTelemetry-Ready) */}
+        {/* 2.5. Sistema */}
         <View style={styles.card}>
           <View style={styles.obsHeaderRow}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
               <ActivityPulseIcon size={15} color="#34D399" />
-              <Text style={styles.sectionTag}>SAUDE DO BFF & TELEMETRIA</Text>
+              <Text style={styles.sectionTag}>SISTEMA</Text>
             </View>
             <TouchableOpacity
               style={styles.obsRefreshBtn}
@@ -608,7 +590,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
 
           <View style={styles.obsMetricsGrid}>
             <View style={styles.obsMetricBox}>
-              <Text style={styles.obsMetricLabel}>API GATEWAY</Text>
+              <Text style={styles.obsMetricLabel}>API</Text>
               <Text
                 style={[
                   styles.obsMetricVal,
@@ -619,7 +601,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
               </Text>
             </View>
             <View style={styles.obsMetricBox}>
-              <Text style={styles.obsMetricLabel}>POSTGRESQL</Text>
+              <Text style={styles.obsMetricLabel}>BANCO</Text>
               <Text
                 style={[
                   styles.obsMetricVal,
@@ -630,7 +612,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
               </Text>
             </View>
             <View style={styles.obsMetricBox}>
-              <Text style={styles.obsMetricLabel}>LATENCIA MEDIA</Text>
+              <Text style={styles.obsMetricLabel}>LATENCIA</Text>
               <Text style={styles.obsMetricVal}>
                 {bffHealth
                   ? `${bffHealth.avgLatencyMs} ms`
@@ -640,7 +622,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
               </Text>
             </View>
             <View style={styles.obsMetricBox}>
-              <Text style={styles.obsMetricLabel}>P95 / SUCESSO</Text>
+              <Text style={styles.obsMetricLabel}>P95</Text>
               <Text style={styles.obsMetricVal}>
                 {bffHealth
                   ? `${bffHealth.p95LatencyMs}ms (${bffHealth.successRatePercent}%)`
@@ -650,8 +632,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
           </View>
 
           <Text selectable style={styles.obsTraceLine} numberOfLines={1}>
-            Ultimo trace_id:{' '}
-            {bffHealth?.lastTraceId || getLastResponseTraceInfo().traceId || 'aguardando requisicao'}
+            {bffHealth?.lastTraceId || getLastResponseTraceInfo().traceId || '-'}
           </Text>
 
           <TouchableOpacity
@@ -660,52 +641,17 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
             activeOpacity={0.8}
           >
             <ShieldAuditIcon size={15} color="#93C5FD" />
-            <Text style={styles.auditShortcutText}>
-              Abrir Painel de Auditoria & Relatorios SLA (PDF / CSV)
-            </Text>
+            <Text style={styles.auditShortcutText}>Auditoria e PDF</Text>
           </TouchableOpacity>
         </View>
 
-        {/* 2.8. Seguranca Avancada: Login Passwordless (Biometria) + 2FA (TOTP RFC 6238) */}
+        {/* Seguranca */}
         <AdvancedSecurityCard onShowToast={(msg) => setToastMessage(msg)} />
 
-        {/* 3. Segurança da Sessão e Armazenamento */}
+        {/* Sessao */}
         <View style={styles.card}>
           <View style={styles.sectionHeader}>
-            <Text style={styles.sectionTag}>SEGURANÇA & ARMAZENAMENTO</Text>
-          </View>
-
-          <View style={styles.auditRow}>
-            <View style={styles.auditCol}>
-              <Text style={styles.auditLabel}>Tokens de Sessão (JWT + Refresh Rotativo)</Text>
-              <Text style={styles.auditValue}>Android Keystore (react-native-keychain)</Text>
-            </View>
-            <View style={styles.hardwareBadge}>
-              <View style={[styles.dot, { backgroundColor: NEUTRAL_THEME.statusRunning.text }]} />
-              <Text style={styles.hardwareBadgeText}>ATIVO</Text>
-            </View>
-          </View>
-
-          <View style={styles.divider} />
-
-          <View style={styles.auditRow}>
-            <View style={styles.auditCol}>
-              <Text style={styles.auditLabel}>Chaves Privadas OCI</Text>
-              <Text style={styles.auditValue}>
-                Jamais salvas no celular (AES-256-GCM somente no BFF)
-              </Text>
-            </View>
-            <View style={styles.hardwareBadge}>
-              <View style={[styles.dot, { backgroundColor: NEUTRAL_THEME.statusRunning.text }]} />
-              <Text style={styles.hardwareBadgeText}>ISOLADO</Text>
-            </View>
-          </View>
-        </View>
-
-        {/* 4. Manutenção e Encerramento */}
-        <View style={styles.card}>
-          <View style={styles.sectionHeader}>
-            <Text style={styles.sectionTag}>MANUTENÇÃO & SESSÃO</Text>
+            <Text style={styles.sectionTag}>SESSAO</Text>
           </View>
 
           <TouchableOpacity
@@ -713,7 +659,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
             onPress={handleClearResourceCache}
             activeOpacity={0.8}
           >
-            <Text style={styles.cacheButtonText}>Limpar Cache Local de Telemetria</Text>
+            <Text style={styles.cacheButtonText}>Limpar cache</Text>
           </TouchableOpacity>
 
           <View style={{ height: 10 }} />
@@ -724,7 +670,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
             activeOpacity={0.8}
           >
             <FingerprintIcon size={15} color="#FBBF24" />
-            <Text style={styles.revokeBioDeviceButtonText}>Revogar Biometria neste Aparelho</Text>
+            <Text style={styles.revokeBioDeviceButtonText}>Revogar biometria</Text>
           </TouchableOpacity>
 
           <View style={{ height: 12 }} />
@@ -734,7 +680,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
             onPress={handleLogout}
             activeOpacity={0.8}
           >
-            <Text style={styles.dangerButtonText}>Sair da Conta</Text>
+            <Text style={styles.dangerButtonText}>Sair</Text>
           </TouchableOpacity>
         </View>
       </ScrollView>
@@ -744,6 +690,11 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
         provider={connectModalProvider}
         onClose={() => setConnectModalProvider(null)}
         onConnect={handleMultiCloudConnect}
+        onPairedSuccess={async () => {
+          await refreshCloudAccounts();
+          await refreshMetrics(true);
+          setToastMessage('Nuvem conectada');
+        }}
       />
 
       <Toast message={toastMessage} onDismiss={() => setToastMessage(null)} />

@@ -141,7 +141,7 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
       name: cfg?.tenancyName || cfg?.accountIdentifier || `Conta ${activeProvider}`,
       provider: activeProvider,
       defaultRegion: cfg?.region || 'sa-saopaulo-1',
-      isSimulationMode: cfg?.authMode === 'DEMO',
+      isSimulationMode: false,
       createdAt: cfg?.lastSyncedAt || new Date().toISOString(),
       updatedAt: cfg?.lastSyncedAt || new Date().toISOString(),
     };
@@ -230,7 +230,7 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
         const merged: CloudResource[] = [];
         const sourcesMap: Partial<Record<CloudProvider, TelemetrySource>> = {};
         let ociHint: string | null = null;
-        let ociErr: string | null = null;
+        let firstErr: string | null = null;
         let anyCache = false;
         let latestCachedHHmm: string | null = null;
 
@@ -241,9 +241,11 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
             anyCache = true;
             if (res.cachedAtHHmm) latestCachedHHmm = res.cachedAtHHmm;
           }
-          if (provider === 'OCI') {
-            if (res.hint) ociHint = res.hint;
-            if (res.error) ociErr = res.error;
+          if (provider === 'OCI' && res.hint) {
+            ociHint = res.hint;
+          }
+          if (res.error && !firstErr) {
+            firstErr = res.error;
           }
         }
 
@@ -257,7 +259,7 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
         setIsOfflineCache(anyCache && primarySource === 'CACHE');
         setCachedAtHHmm(latestCachedHHmm);
         setPolicyHint(ociHint);
-        setSyncError(ociErr);
+        setSyncError(firstErr);
 
         setResources(merged);
         setSelectedResource((prev) => {
@@ -512,7 +514,7 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
         activeProvider,
         connectedProviders,
         activeAccount,
-        isSimulationMode: telemetrySource === 'SIMULATION',
+        isSimulationMode: false,
         timeRange,
         selectedResource,
         activeIncidents,

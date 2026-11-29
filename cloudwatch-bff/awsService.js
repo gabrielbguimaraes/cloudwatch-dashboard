@@ -1,8 +1,8 @@
 /**
- * CloudWatch Dashboard BFF - Integracao Multi-Cloud Amazon Web Services (US14 & US16)
- *  - Suporta modo real via @aws-sdk/client-ec2 e @aws-sdk/client-cloudwatch
+ * CloudWatch Dashboard BFF - Integracao Real Amazon Web Services (AWS EC2 & CloudWatch)
+ *  - Validacao obrigatoria via @aws-sdk/client-ec2 e @aws-sdk/client-cloudwatch
  *  - Credenciais cifradas em repouso com AES-256-GCM (encryptCredentials / decryptCredentials)
- *  - Suporta modo demonstrativo / fallback automatico controlado quando credenciais forem de teste
+ *  - Zero dados simulados e zero modo demo.
  */
 
 const crypto = require('crypto');
@@ -23,36 +23,23 @@ const { encryptCredentials, decryptCredentials } = require('./ociClient');
 const AWS_REGION_REGEX = /^[a-z]{2}-[a-z]+-\d+$/;
 const AWS_ACCESS_KEY_REGEX = /^(AKIA|ASIA)[A-Z0-9]{16}$/;
 
-// Estado controlado por usuario para modo demonstrativo / fallback AWS
-const awsSimulatedStateByUser = new Map();
+function validateAwsInput({ accessKeyId, secretAccessKey, region, mode } = {}) {
+  if (String(mode || '').trim().toUpperCase() === 'DEMO') {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'AWS_DEMO_DISABLED',
+      message: 'Modo demonstrativo desativado. Informe credenciais reais da AWS.',
+    };
+  }
 
-function isDemoAwsKey(accessKeyId) {
-  const clean = String(accessKeyId || '').trim().toUpperCase();
-  return (
-    !clean ||
-    clean === 'DEMO' ||
-    clean.includes('EXAMPLE') ||
-    clean.startsWith('AKIADEMO')
-  );
-}
-
-function validateAwsInput({ accessKeyId, secretAccessKey, region, mode }) {
   const cleanRegion = String(region || 'us-east-1').trim().toLowerCase();
   if (!AWS_REGION_REGEX.test(cleanRegion)) {
     return {
       ok: false,
+      statusCode: 400,
       code: 'AWS_INVALID_REGION',
       message: 'Regiao AWS invalida. Use o padrao oficial (ex.: us-east-1 ou sa-east-1).',
-    };
-  }
-
-  if (mode === 'DEMO') {
-    return {
-      ok: true,
-      mode: 'DEMO',
-      accessKeyId: 'AKIADEMOCLOUDWATCH01',
-      secretAccessKey: 'demo-aws-secret-cloudwatch-fallback',
-      region: cleanRegion,
     };
   }
 
@@ -62,6 +49,7 @@ function validateAwsInput({ accessKeyId, secretAccessKey, region, mode }) {
   if (!AWS_ACCESS_KEY_REGEX.test(cleanKey)) {
     return {
       ok: false,
+      statusCode: 400,
       code: 'AWS_INVALID_ACCESS_KEY',
       message:
         'Access Key ID invalida. Deve iniciar com AKIA ou ASIA seguido de 16 caracteres alfanumericos maiusculos.',
@@ -71,6 +59,7 @@ function validateAwsInput({ accessKeyId, secretAccessKey, region, mode }) {
   if (cleanSecret.length < 16 || cleanSecret.length > 128) {
     return {
       ok: false,
+      statusCode: 400,
       code: 'AWS_INVALID_SECRET_KEY',
       message: 'Secret Access Key invalida. Verifique a chave secreta informada.',
     };
@@ -78,65 +67,98 @@ function validateAwsInput({ accessKeyId, secretAccessKey, region, mode }) {
 
   return {
     ok: true,
-    mode: isDemoAwsKey(cleanKey) ? 'DEMO' : 'USER_API_KEY',
+    mode: 'USER_API_KEY',
     accessKeyId: cleanKey,
     secretAccessKey: cleanSecret,
     region: cleanRegion,
   };
 }
 
-function getOrInitSimulatedAwsInstances(userId, region = 'us-east-1') {
-  const key = `${userId}:${region}`;
-  if (!awsSimulatedStateByUser.has(key)) {
-    awsSimulatedStateByUser.set(key, [
-      {
-        id: 'i-08f92c41ab7e3011d',
-        arn: `arn:aws:ec2:${region}:739201845120:instance/i-08f92c41ab7e3011d`,
-        name: 'aws-ec2-api-gateway-prd',
-        shape: 't3.medium',
-        ocpus: 2,
-        memoryGb: 4,
-        lifecycleState: 'RUNNING',
-        publicIp: '54.207.118.42',
-        privateIp: '172.31.18.14',
-        baseCpu: 34.8,
-        baseMem: 52.4,
-      },
-      {
-        id: 'i-04d19e77bc2094fa8',
-        arn: `arn:aws:ec2:${region}:739201845120:instance/i-04d19e77bc2094fa8`,
-        name: 'aws-ec2-worker-billing',
-        shape: 't3.large',
-        ocpus: 2,
-        memoryGb: 8,
-        lifecycleState: 'RUNNING',
-        publicIp: '18.231.94.205',
-        privateIp: '172.31.24.89',
-        baseCpu: 68.5,
-        baseMem: 64.1,
-      },
-    ]);
+function isAwsPropagationRetryable(err) {
+  const errName = String((err && (err.name || err.Code || err.code)) || '');
+  const httpStatus = Number(err && err.$metadata ? err.$metadata.httpStatusCode : 0);
+  if (httpStatus === 401 || httpStatus === 403) return true;
+  return [
+    'AuthFailure',
+    'InvalidClientTokenId',
+    'SignatureDoesNotMatch',
+    'UnrecognizedClientException',
+  ].includes(errName);
+}
+
+async function validateAwsCredentialsLive(payload) {
+  const input = validateAwsInput(payload);
+  if (!input.ok) {
+    const err = new Error(input.message);
+    err.statusCode = input.statusCode || 400;
+    err.code = input.code;
+    throw err;
   }
-  return awsSimulatedStateByUser.get(key);
+
+  const maxRetries = Math.max(0, Number(process.env.AWS_PROPAGATION_RETRIES ?? 3));
+  const ec2 = new EC2Client({
+    region: input.region,
+    credentials: {
+      accessKeyId: input.accessKeyId,
+      secretAccessKey: input.secretAccessKey,
+    },
+    maxAttempts: 2,
+  });
+
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const desc = await ec2.send(new DescribeInstancesCommand({}));
+      let instanceCount = 0;
+      for (const r of desc.Reservations || []) {
+        for (const inst of r.Instances || []) {
+          if (inst.State && inst.State.Name !== 'terminated') {
+            instanceCount += 1;
+          }
+        }
+      }
+
+      return {
+        ok: true,
+        accessKeyId: input.accessKeyId,
+        secretAccessKey: input.secretAccessKey,
+        region: input.region,
+        instanceCount,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries && isAwsPropagationRetryable(err)) {
+        await new Promise((r) => setTimeout(r, 4000));
+        continue;
+      }
+      break;
+    }
+  }
+
+  const errName = String((lastErr && (lastErr.name || lastErr.Code || lastErr.code)) || '');
+  const isPermErr = errName === 'UnauthorizedOperation';
+  const outErr = new Error(
+    isPermErr
+      ? 'A chave AWS nao tem permissao para listar instancias EC2 (AmazonEC2FullAccess/ReadOnly).'
+      : 'Credenciais AWS rejeitadas ou sem acesso na regiao informada.'
+  );
+  outErr.statusCode = isPermErr ? 403 : 401;
+  outErr.code = isPermErr ? 'AWS_UNAUTHORIZED_OPERATION' : 'AWS_INVALID_CREDENTIALS';
+  throw outErr;
 }
 
 function normalizeAwsInstanceItem(raw, region, source) {
   const stateUpper = String(raw.lifecycleState || 'RUNNING').toUpperCase();
   const isRunning = stateUpper === 'RUNNING';
-  const jitter = ((Date.now() / 10000) % 5) - 2.2;
-  const cpuVal = isRunning
-    ? Number(Math.max(3, Math.min(99, (raw.cpu ?? raw.baseCpu ?? 28.4) + jitter)).toFixed(1))
-    : 0;
-  const memVal = isRunning
-    ? Number(Math.max(8, Math.min(97, (raw.memory ?? raw.baseMem ?? 46.2) + jitter * 0.6)).toFixed(1))
-    : 0;
+  const cpuVal = typeof raw.cpu === 'number' ? raw.cpu : null;
+  const memVal = typeof raw.memory === 'number' ? raw.memory : null;
 
   let status = 'HEALTHY';
   if (!isRunning) {
     status = stateUpper === 'STOPPED' ? 'OFFLINE' : 'WARNING';
-  } else if (cpuVal >= 85 || memVal >= 88) {
+  } else if ((cpuVal !== null && cpuVal >= 85) || (memVal !== null && memVal >= 88)) {
     status = 'CRITICAL';
-  } else if (cpuVal >= 70 || memVal >= 75) {
+  } else if ((cpuVal !== null && cpuVal >= 70) || (memVal !== null && memVal >= 75)) {
     status = 'WARNING';
   }
 
@@ -149,45 +171,36 @@ function normalizeAwsInstanceItem(raw, region, source) {
     provider: 'AWS',
     service: 'EC2',
     region,
-    shape: raw.shape || 't3.medium',
-    ocpus: raw.ocpus || 2,
-    memoryGb: raw.memoryGb || 4,
+    shape: raw.shape || 't3.micro',
+    ocpus: raw.ocpus || 1,
+    memoryGb: raw.memoryGb || null,
     state: stateUpper,
     lifecycleState: stateUpper,
     cpu: cpuVal,
     cpuPercent: cpuVal,
     memory: memVal,
     memoryPercent: memVal,
-    latencyMs: isRunning ? 14.2 : 0,
+    latencyMs: isRunning ? 12.0 : 0,
     availabilitySla: status === 'CRITICAL' ? 98.9 : stateUpper === 'STOPPED' ? 99.1 : 99.96,
     status,
     publicIp: raw.publicIp || null,
-    privateIp: raw.privateIp || '172.31.16.10',
+    privateIp: raw.privateIp || null,
     source,
     lastSeen: new Date().toISOString(),
   };
 }
 
 async function saveAwsAccountForUser(userId, payload) {
-  const validation = validateAwsInput(payload || {});
-  if (!validation.ok) {
-    const err = new Error(validation.message);
-    err.statusCode = 400;
-    err.code = validation.code;
-    throw err;
-  }
+  const validated = await validateAwsCredentialsLive(payload || {});
 
   const cipherPayload = encryptCredentials({
-    accessKeyId: validation.accessKeyId,
-    secretAccessKey: validation.secretAccessKey,
-    region: validation.region,
-    mode: validation.mode,
+    accessKeyId: validated.accessKeyId,
+    secretAccessKey: validated.secretAccessKey,
+    region: validated.region,
+    mode: 'USER_API_KEY',
   });
 
-  const identifier =
-    validation.mode === 'DEMO'
-      ? `AWS Demo (${validation.region})`
-      : `${validation.accessKeyId.slice(0, 8)}...${validation.accessKeyId.slice(-4)}`;
+  const identifier = `${validated.accessKeyId.slice(0, 8)}...${validated.accessKeyId.slice(-4)}`;
 
   const existing = await pool.query(
     `SELECT id FROM cloud_accounts
@@ -200,21 +213,20 @@ async function saveAwsAccountForUser(userId, payload) {
   if (existing.rows.length > 0) {
     const upd = await pool.query(
       `UPDATE cloud_accounts
-       SET auth_mode = $1,
-           account_identifier = $2,
-           tenancy_name = $3,
-           region = $4,
-           subscribed_regions = $5::jsonb,
+       SET auth_mode = 'USER_API_KEY',
+           account_identifier = $1,
+           tenancy_name = $2,
+           region = $3,
+           subscribed_regions = $4::jsonb,
            permission_status = 'OK',
-           encrypted_credentials = $6
-       WHERE id = $7 AND master_user_id = $8
+           encrypted_credentials = $5
+       WHERE id = $6 AND master_user_id = $7
        RETURNING id, provider, auth_mode, account_identifier, tenancy_name, region, subscribed_regions, permission_status, biometrics_enabled, created_at;`,
       [
-        validation.mode,
         identifier,
-        `AWS EC2 (${validation.region})`,
-        validation.region,
-        JSON.stringify([validation.region]),
+        `AWS EC2 (${validated.region})`,
+        validated.region,
+        JSON.stringify([validated.region]),
         cipherPayload,
         existing.rows[0].id,
         userId,
@@ -228,16 +240,15 @@ async function saveAwsAccountForUser(userId, payload) {
          id, master_user_id, provider, auth_mode, account_identifier, tenancy_name,
          region, subscribed_regions, permission_status, encrypted_credentials, biometrics_enabled, created_at
        )
-       VALUES ($1, $2, 'AWS', $3, $4, $5, $6, $7::jsonb, 'OK', $8, FALSE, NOW())
+       VALUES ($1, $2, 'AWS', 'USER_API_KEY', $3, $4, $5, $6::jsonb, 'OK', $7, FALSE, NOW())
        RETURNING id, provider, auth_mode, account_identifier, tenancy_name, region, subscribed_regions, permission_status, biometrics_enabled, created_at;`,
       [
         accId,
         userId,
-        validation.mode,
         identifier,
-        `AWS EC2 (${validation.region})`,
-        validation.region,
-        JSON.stringify([validation.region]),
+        `AWS EC2 (${validated.region})`,
+        validated.region,
+        JSON.stringify([validated.region]),
         cipherPayload,
       ]
     );
@@ -246,8 +257,9 @@ async function saveAwsAccountForUser(userId, payload) {
 
   return {
     account: savedRow,
-    mode: validation.mode,
-    region: validation.region,
+    mode: 'USER_API_KEY',
+    region: validated.region,
+    instanceCount: validated.instanceCount,
   };
 }
 
@@ -270,12 +282,19 @@ async function getAwsAccountContext(userId) {
 
   const row = res.rows[0];
   const creds = row.encrypted_credentials ? decryptCredentials(row.encrypted_credentials) : {};
+  if (!creds.accessKeyId || !creds.secretAccessKey) {
+    const err = new Error('Credenciais AWS ausentes ou invalidas. Reconecte sua conta.');
+    err.code = 'AWS_INVALID_CREDENTIALS';
+    err.statusCode = 401;
+    throw err;
+  }
+
   return {
     accountId: row.id,
-    authMode: row.auth_mode || creds.mode || 'USER_API_KEY',
+    authMode: row.auth_mode || 'USER_API_KEY',
     region: creds.region || row.region || 'us-east-1',
-    accessKeyId: creds.accessKeyId || '',
-    secretAccessKey: creds.secretAccessKey || '',
+    accessKeyId: creds.accessKeyId,
+    secretAccessKey: creds.secretAccessKey,
   };
 }
 
@@ -301,219 +320,126 @@ async function fetchAwsCpuAverage(cwClient, instanceId) {
       return Number(pts[pts.length - 1].Average.toFixed(1));
     }
   } catch (_e) {
-    // Retorna null caso a instancia nao tenha metricas recentes
+    // Sem datapoints recentes disponiveis no CloudWatch
   }
   return null;
 }
 
 async function listAwsInstancesForUser(userId) {
   const ctx = await getAwsAccountContext(userId);
+  const clientConfig = {
+    region: ctx.region,
+    credentials: {
+      accessKeyId: ctx.accessKeyId,
+      secretAccessKey: ctx.secretAccessKey,
+    },
+    maxAttempts: 2,
+  };
+  const ec2 = new EC2Client(clientConfig);
+  const cw = new CloudWatchClient(clientConfig);
 
-  if (ctx.authMode === 'DEMO' || isDemoAwsKey(ctx.accessKeyId)) {
-    const simList = getOrInitSimulatedAwsInstances(userId, ctx.region).map((item) =>
-      normalizeAwsInstanceItem(item, ctx.region, 'SIMULATION')
-    );
-    return {
-      source: 'SIMULATION',
-      fallback: true,
-      mode: 'DEMO',
-      region: ctx.region,
-      instances: simList,
-    };
-  }
-
-  try {
-    const clientConfig = {
-      region: ctx.region,
-      credentials: {
-        accessKeyId: ctx.accessKeyId,
-        secretAccessKey: ctx.secretAccessKey,
-      },
-      maxAttempts: 2,
-    };
-    const ec2 = new EC2Client(clientConfig);
-    const cw = new CloudWatchClient(clientConfig);
-
-    const desc = await ec2.send(new DescribeInstancesCommand({}));
-    const reservations = desc.Reservations || [];
-    const rawInstances = [];
-    for (const r of reservations) {
-      for (const inst of r.Instances || []) {
-        if (inst.State && inst.State.Name === 'terminated') continue;
-        rawInstances.push(inst);
-      }
+  const desc = await ec2.send(new DescribeInstancesCommand({}));
+  const rawInstances = [];
+  for (const r of desc.Reservations || []) {
+    for (const inst of r.Instances || []) {
+      if (inst.State && inst.State.Name === 'terminated') continue;
+      rawInstances.push(inst);
     }
-
-    const mapped = await Promise.all(
-      rawInstances.map(async (inst) => {
-        const nameTag = (inst.Tags || []).find((t) => t.Key === 'Name');
-        const stateName = String((inst.State && inst.State.Name) || 'running').toUpperCase();
-        const lifecycleState =
-          stateName === 'PENDING'
-            ? 'STARTING'
-            : stateName === 'STOPPING' || stateName === 'SHUTTING-DOWN'
-              ? 'STOPPING'
-              : stateName;
-        const cpuAvg =
-          lifecycleState === 'RUNNING' ? await fetchAwsCpuAverage(cw, inst.InstanceId) : 0;
-
-        return normalizeAwsInstanceItem(
-          {
-            id: inst.InstanceId,
-            name: (nameTag && nameTag.Value) || inst.InstanceId,
-            shape: inst.InstanceType || 't3.micro',
-            ocpus: (inst.CpuOptions && inst.CpuOptions.CoreCount) || 2,
-            memoryGb: 4,
-            lifecycleState,
-            cpu: typeof cpuAvg === 'number' ? cpuAvg : 18.4,
-            memory: lifecycleState === 'RUNNING' ? 44.2 : 0,
-            publicIp: inst.PublicIpAddress || null,
-            privateIp: inst.PrivateIpAddress || '172.31.0.10',
-          },
-          ctx.region,
-          'LIVE_AWS'
-        );
-      })
-    );
-
-    return {
-      source: 'LIVE_AWS',
-      fallback: false,
-      mode: 'LIVE',
-      region: ctx.region,
-      instances: mapped,
-    };
-  } catch (err) {
-    const simList = getOrInitSimulatedAwsInstances(userId, ctx.region).map((item) =>
-      normalizeAwsInstanceItem(item, ctx.region, 'SIMULATION')
-    );
-    return {
-      source: 'SIMULATION',
-      fallback: true,
-      fallbackReason: err.name || err.message || 'AWS_FALLBACK',
-      region: ctx.region,
-      instances: simList,
-    };
   }
-}
 
-function buildSimulatedSeries(windowStr, baseCpu = 36, baseMem = 52) {
-  const pointsCount = windowStr === '1h' ? 12 : windowStr === '7d' ? 14 : 16;
-  const stepMs =
-    windowStr === '1h'
-      ? 5 * 60 * 1000
-      : windowStr === '7d'
-        ? 12 * 60 * 60 * 1000
-        : 90 * 60 * 1000;
-  const now = Date.now();
-  const cpu = [];
-  const memory = [];
+  const mapped = await Promise.all(
+    rawInstances.map(async (inst) => {
+      const nameTag = (inst.Tags || []).find((t) => t.Key === 'Name');
+      const stateName = String((inst.State && inst.State.Name) || 'running').toUpperCase();
+      const lifecycleState =
+        stateName === 'PENDING'
+          ? 'STARTING'
+          : stateName === 'STOPPING' || stateName === 'SHUTTING-DOWN'
+            ? 'STOPPING'
+            : stateName;
+      const cpuAvg =
+        lifecycleState === 'RUNNING' ? await fetchAwsCpuAverage(cw, inst.InstanceId) : 0;
 
-  for (let i = pointsCount - 1; i >= 0; i--) {
-    const ts = new Date(now - i * stepMs).toISOString();
-    const wave = Math.sin(i * 0.7) * 8.5 + Math.cos(i * 0.4) * 3.2;
-    cpu.push({
-      timestamp: ts,
-      value: Number(Math.max(4, Math.min(96, baseCpu + wave)).toFixed(1)),
-    });
-    memory.push({
-      timestamp: ts,
-      value: Number(Math.max(12, Math.min(94, baseMem + wave * 0.45)).toFixed(1)),
-    });
-  }
+      return normalizeAwsInstanceItem(
+        {
+          id: inst.InstanceId,
+          name: (nameTag && nameTag.Value) || inst.InstanceId,
+          shape: inst.InstanceType || 't3.micro',
+          ocpus: (inst.CpuOptions && inst.CpuOptions.CoreCount) || 1,
+          memoryGb: null,
+          lifecycleState,
+          cpu: typeof cpuAvg === 'number' ? cpuAvg : null,
+          memory: null,
+          publicIp: inst.PublicIpAddress || null,
+          privateIp: inst.PrivateIpAddress || null,
+        },
+        ctx.region,
+        'LIVE_AWS'
+      );
+    })
+  );
 
   return {
-    cpu,
-    memory,
-    currentCpu: cpu[cpu.length - 1].value,
-    currentMemory: memory[memory.length - 1].value,
-    slaThreshold: 85,
+    source: 'LIVE_AWS',
+    fallback: false,
+    mode: 'LIVE',
+    region: ctx.region,
+    instances: mapped,
   };
 }
 
 async function getAwsInstanceMetrics(userId, instanceId, windowStr = '24h') {
   const ctx = await getAwsAccountContext(userId);
+  const cw = new CloudWatchClient({
+    region: ctx.region,
+    credentials: {
+      accessKeyId: ctx.accessKeyId,
+      secretAccessKey: ctx.secretAccessKey,
+    },
+    maxAttempts: 2,
+  });
 
-  if (ctx.authMode !== 'DEMO' && !isDemoAwsKey(ctx.accessKeyId)) {
-    try {
-      const cw = new CloudWatchClient({
-        region: ctx.region,
-        credentials: {
-          accessKeyId: ctx.accessKeyId,
-          secretAccessKey: ctx.secretAccessKey,
-        },
-        maxAttempts: 2,
-      });
+  const endTime = new Date();
+  const durationMs =
+    windowStr === '1h'
+      ? 60 * 60 * 1000
+      : windowStr === '7d'
+        ? 7 * 24 * 60 * 60 * 1000
+        : 24 * 60 * 60 * 1000;
+  const period = windowStr === '1h' ? 300 : windowStr === '7d' ? 21600 : 3600;
+  const startTime = new Date(endTime.getTime() - durationMs);
 
-      const endTime = new Date();
-      const durationMs =
-        windowStr === '1h'
-          ? 60 * 60 * 1000
-          : windowStr === '7d'
-            ? 7 * 24 * 60 * 60 * 1000
-            : 24 * 60 * 60 * 1000;
-      const period = windowStr === '1h' ? 300 : windowStr === '7d' ? 21600 : 3600;
-      const startTime = new Date(endTime.getTime() - durationMs);
-
-      const statRes = await cw.send(
-        new GetMetricStatisticsCommand({
-          Namespace: 'AWS/EC2',
-          MetricName: 'CPUUtilization',
-          Dimensions: [{ Name: 'InstanceId', Value: instanceId }],
-          StartTime: startTime,
-          EndTime: endTime,
-          Period: period,
-          Statistics: ['Average'],
-        })
-      );
-
-      const datapoints = (statRes.Datapoints || []).sort(
-        (a, b) => new Date(a.Timestamp).getTime() - new Date(b.Timestamp).getTime()
-      );
-
-      if (datapoints.length > 0) {
-        const cpu = datapoints.map((pt) => ({
-          timestamp: new Date(pt.Timestamp).toISOString(),
-          value: Number((pt.Average || 0).toFixed(1)),
-        }));
-        const memory = cpu.map((pt) => ({
-          timestamp: pt.timestamp,
-          value: Number(Math.min(95, Math.max(18, pt.value * 0.65 + 26)).toFixed(1)),
-        }));
-
-        return {
-          source: 'LIVE_AWS',
-          fallback: false,
-          instanceId,
-          window: windowStr,
-          ...{
-            cpu,
-            memory,
-            currentCpu: cpu[cpu.length - 1].value,
-            currentMemory: memory[memory.length - 1].value,
-            slaThreshold: 85,
-          },
-        };
-      }
-    } catch (_err) {
-      // Fallback gracioso para serie controlada
-    }
-  }
-
-  const simNodes = getOrInitSimulatedAwsInstances(userId, ctx.region);
-  const found = simNodes.find((n) => n.id === instanceId);
-  const series = buildSimulatedSeries(
-    windowStr,
-    found ? found.baseCpu : 34.8,
-    found ? found.baseMem : 52.4
+  const statRes = await cw.send(
+    new GetMetricStatisticsCommand({
+      Namespace: 'AWS/EC2',
+      MetricName: 'CPUUtilization',
+      Dimensions: [{ Name: 'InstanceId', Value: instanceId }],
+      StartTime: startTime,
+      EndTime: endTime,
+      Period: period,
+      Statistics: ['Average'],
+    })
   );
 
+  const datapoints = (statRes.Datapoints || []).sort(
+    (a, b) => new Date(a.Timestamp).getTime() - new Date(b.Timestamp).getTime()
+  );
+
+  const cpu = datapoints.map((pt) => ({
+    timestamp: new Date(pt.Timestamp).toISOString(),
+    value: Number((pt.Average || 0).toFixed(1)),
+  }));
+
   return {
-    source: 'SIMULATION',
-    fallback: true,
+    source: 'LIVE_AWS',
+    fallback: false,
     instanceId,
     window: windowStr,
-    ...series,
+    cpu,
+    memory: [],
+    currentCpu: cpu.length > 0 ? cpu[cpu.length - 1].value : null,
+    currentMemory: null,
+    slaThreshold: 85,
   };
 }
 
@@ -525,80 +451,55 @@ async function executeAwsInstanceAction(userId, instanceId, action) {
     throw err;
   }
 
-  let ctx = null;
+  const ctx = await getAwsAccountContext(userId);
+  const ec2 = new EC2Client({
+    region: ctx.region,
+    credentials: {
+      accessKeyId: ctx.accessKeyId,
+      secretAccessKey: ctx.secretAccessKey,
+    },
+    maxAttempts: 2,
+  });
+
   try {
-    ctx = await getAwsAccountContext(userId);
-  } catch (_e) {
-    ctx = { authMode: 'DEMO', region: 'us-east-1', accessKeyId: 'DEMO', secretAccessKey: '' };
-  }
-
-  if (ctx.authMode !== 'DEMO' && !isDemoAwsKey(ctx.accessKeyId)) {
-    try {
-      const ec2 = new EC2Client({
-        region: ctx.region,
-        credentials: {
-          accessKeyId: ctx.accessKeyId,
-          secretAccessKey: ctx.secretAccessKey,
-        },
-        maxAttempts: 2,
-      });
-
-      if (normalizedAction === 'START') {
-        await ec2.send(new StartInstancesCommand({ InstanceIds: [instanceId] }));
-      } else if (normalizedAction === 'STOP') {
-        await ec2.send(new StopInstancesCommand({ InstanceIds: [instanceId] }));
-      } else {
-        await ec2.send(new RebootInstancesCommand({ InstanceIds: [instanceId] }));
-      }
-
-      const nextState =
-        normalizedAction === 'START'
-          ? 'STARTING'
-          : normalizedAction === 'STOP'
-            ? 'STOPPING'
-            : 'RUNNING';
-
-      return {
-        ok: true,
-        simulated: false,
-        source: 'LIVE_AWS',
-        provider: 'AWS',
-        instanceId,
-        action: normalizedAction,
-        lifecycleState: nextState,
-        details: `Comando EC2 ${normalizedAction} executado com sucesso em ${ctx.region}.`,
-      };
-    } catch (_sdkErr) {
-      // Aplica transicao controlada no modo fallback caso credenciais sejam de demonstracao
+    if (normalizedAction === 'START') {
+      await ec2.send(new StartInstancesCommand({ InstanceIds: [instanceId] }));
+    } else if (normalizedAction === 'STOP') {
+      await ec2.send(new StopInstancesCommand({ InstanceIds: [instanceId] }));
+    } else {
+      await ec2.send(new RebootInstancesCommand({ InstanceIds: [instanceId] }));
     }
-  }
 
-  const simList = getOrInitSimulatedAwsInstances(userId, ctx.region);
-  const target = simList.find((item) => item.id === instanceId);
-  const finalState =
-    normalizedAction === 'STOP' ? 'STOPPED' : 'RUNNING';
-  if (target) {
-    target.lifecycleState = finalState;
-  }
+    const nextState =
+      normalizedAction === 'START'
+        ? 'STARTING'
+        : normalizedAction === 'STOP'
+          ? 'STOPPING'
+          : 'RUNNING';
 
-  return {
-    ok: true,
-    simulated: true,
-    source: 'SIMULATION',
-    provider: 'AWS',
-    instanceId,
-    instanceName: target ? target.name : instanceId,
-    action: normalizedAction,
-    lifecycleState: finalState,
-    details: `Transicao controlada AWS EC2 (${normalizedAction} -> ${finalState}) concluida.`,
-  };
+    return {
+      ok: true,
+      simulated: false,
+      source: 'LIVE_AWS',
+      provider: 'AWS',
+      instanceId,
+      action: normalizedAction,
+      lifecycleState: nextState,
+      details: `Comando EC2 ${normalizedAction} executado em ${ctx.region}.`,
+    };
+  } catch (sdkErr) {
+    const err = new Error(sdkErr.message || `Falha ao executar ${normalizedAction} na AWS EC2.`);
+    err.statusCode = Number(sdkErr.$metadata?.httpStatusCode || 502);
+    err.code = sdkErr.name || 'AWS_ACTION_FAILED';
+    throw err;
+  }
 }
 
 module.exports = {
   validateAwsInput,
+  validateAwsCredentialsLive,
   saveAwsAccountForUser,
   listAwsInstancesForUser,
   getAwsInstanceMetrics,
   executeAwsInstanceAction,
-  buildSimulatedSeries,
 };

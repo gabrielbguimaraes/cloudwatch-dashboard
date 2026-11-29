@@ -37,7 +37,8 @@ export interface SecurityStatusPayload {
 export interface TwoFactorSetupPayload {
   secret: string;
   otpauthUrl: string;
-  qrCodeDataUrl?: string | null;
+  accountName?: string;
+  issuer?: string;
 }
 
 export interface ApiResponse<T = any> {

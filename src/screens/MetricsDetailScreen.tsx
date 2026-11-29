@@ -65,7 +65,6 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
     selectedResource,
     setSelectedResource,
     refreshMetrics,
-    mitigateAnomaly,
   } = useCloud();
 
   const {
@@ -102,7 +101,6 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
   const [dockerContainers, setDockerContainers] = useState<DockerContainerInfo[]>([]);
   const [restartingContainerName, setRestartingContainerName] = useState<string | null>(null);
   const [isSshModalOpen, setIsSshModalOpen] = useState<boolean>(false);
-  const [isMitigating, setIsMitigating] = useState<boolean>(false);
 
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -141,7 +139,7 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
     setProbeError(null);
   }, [instanceOcid]);
 
-  // Busca séries temporais (OCI Monitoring ou Multi-Cloud)
+  // Busca séries temporais (OCI / AWS / GCP)
   const loadMetrics = useCallback(async () => {
     if (!masterUser?.id || !instanceOcid) return;
 
@@ -152,7 +150,8 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
       masterUser.id,
       instanceOcid,
       timeWindow,
-      activeOciAccountId
+      activeOciAccountId,
+      activeInstance?.provider
     );
 
     setMetricsData(res.data);
@@ -164,7 +163,7 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
       setToastMessage(res.error);
     }
     setIsMetricsLoading(false);
-  }, [masterUser?.id, instanceOcid, timeWindow, activeOciAccountId]);
+  }, [masterUser?.id, instanceOcid, timeWindow, activeOciAccountId, activeInstance?.provider]);
 
   useEffect(() => {
     loadMetrics();
@@ -184,6 +183,7 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
         severity: logFilter,
         search: logSearchQuery,
         accountId: activeOciAccountId,
+        provider: activeInstance?.provider,
       }
     );
 
@@ -195,7 +195,15 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
       setToastMessage(res.error);
     }
     setIsLogsLoading(false);
-  }, [masterUser?.id, instanceOcid, logFilter, logSearchQuery, activeOciAccountId, metricsError]);
+  }, [
+    masterUser?.id,
+    instanceOcid,
+    logFilter,
+    logSearchQuery,
+    activeOciAccountId,
+    activeInstance?.provider,
+    metricsError,
+  ]);
 
   useEffect(() => {
     loadLogs();
@@ -302,24 +310,12 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
         setReloadTick((n) => n + 1);
         setToastMessage(res.message);
       } else {
-        setToastMessage(res.error || `Falha ao reiniciar container ${containerName}.`);
+        setToastMessage(res.error || `Falha ao reiniciar ${containerName}.`);
       }
     } catch {
-      setToastMessage(`Erro de rede ao reiniciar container ${containerName}.`);
+      setToastMessage(`Erro ao reiniciar ${containerName}.`);
     } finally {
       setRestartingContainerName(null);
-    }
-  };
-
-  const handleMitigateRootCause = async () => {
-    setIsMitigating(true);
-    try {
-      await mitigateAnomaly(instanceOcid);
-      const res = await mitigateAnomaly(activeInstance.id);
-      setReloadTick((n) => n + 1);
-      setToastMessage(res.message);
-    } finally {
-      setIsMitigating(false);
     }
   };
 
@@ -476,11 +472,10 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
             }}
             activeOpacity={0.7}
           >
-            <Text style={styles.navBackText}>← Painel</Text>
+            <Text style={styles.navBackText}>← Voltar</Text>
           </TouchableOpacity>
 
           <View style={styles.navActionGroup}>
-            {/* Badge Visível LIVE ou CACHE */}
             <View
               style={[
                 styles.sourceBadge,
@@ -511,35 +506,30 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
             >
               <FileReportIcon size={14} color="#93C5FD" />
               <Text style={styles.pdfHeaderBtnText}>
-                {isExportingPdf ? 'Gerando...' : 'Relatório'}
+                {isExportingPdf ? '...' : 'PDF'}
               </Text>
             </TouchableOpacity>
           </View>
         </View>
 
-        {/* Banner Offline-First quando exibindo snapshot em cache */}
         {isDisplayingCache && (
           <View style={styles.cacheBanner}>
             <View style={{ flex: 1 }}>
               <Text style={styles.cacheBannerTitle}>
-                Dados em cache de {cacheTimeDisplay}
-              </Text>
-              <Text style={styles.cacheBannerSub}>
-                Servidor BFF indisponível. Exibindo último snapshot real salvo para esta instância.
+                Cache de {cacheTimeDisplay}
               </Text>
             </View>
             <TouchableOpacity
               style={styles.cacheRetryBtn}
               onPress={() => setReloadTick((n) => n + 1)}
             >
-              <Text style={styles.cacheRetryBtnText}>Tentar novamente</Text>
+              <Text style={styles.cacheRetryBtnText}>Atualizar</Text>
             </TouchableOpacity>
           </View>
         )}
 
-        {/* Seletor Horizontal de Instâncias Reais */}
         <View style={styles.pickerSection}>
-          <Text style={styles.sectionHeaderTitle}>SELECIONE A INSTÂNCIA</Text>
+          <Text style={styles.sectionHeaderTitle}>INSTANCIA</Text>
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
@@ -656,7 +646,7 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
                   isCorrelationActive && styles.correlationToggleTextActive,
                 ]}
               >
-                Sobrepor RAM
+                RAM
               </Text>
             </TouchableOpacity>
           </View>
@@ -691,29 +681,25 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
           {isMetricsLoading && !hasChartSeries ? (
             <View style={styles.chartEmptyBox}>
               <ActivityIndicator size="small" color="#38BDF8" />
-              <Text style={styles.chartEmptyText}>
-                Consultando séries temporais no OCI Monitoring ({timeWindow})...
-              </Text>
             </View>
           ) : !metricsData && metricsError ? (
             <View style={styles.chartEmptyBox}>
-              <Text style={styles.chartEmptyTitle}>Falha ao obter métricas</Text>
+              <Text style={styles.chartEmptyTitle}>Erro ao carregar metricas</Text>
               <Text style={styles.chartEmptyText}>{metricsError}</Text>
               <TouchableOpacity
                 style={styles.retrySmallBtn}
                 onPress={() => setReloadTick((n) => n + 1)}
               >
-                <Text style={styles.retrySmallBtnText}>Tentar novamente</Text>
+                <Text style={styles.retrySmallBtnText}>Atualizar</Text>
               </TouchableOpacity>
             </View>
           ) : !hasChartSeries ? (
             <View style={styles.chartEmptyBox}>
               <Text style={styles.chartEmptyTitle}>
-                Sem pontos de telemetria nesta janela ({timeWindow})
+                Sem pontos ({timeWindow})
               </Text>
               <Text style={styles.chartEmptyText}>
-                {metricsHint ||
-                  'Nenhum datapoint retornado pelo namespace oci_computeagent. Verifique se a VM está em execução (RUNNING) e se o plugin "Compute Instance Monitoring" do Oracle Cloud Agent está habilitado.'}
+                Sem datapoints nesta janela.
               </Text>
             </View>
           ) : (
@@ -923,12 +909,7 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
                       { color: isAnomalyActive ? '#FCA5A5' : '#4ADE80' },
                     ]}
                   >
-                    DIAGNÓSTICO DE CAUSA RAIZ
-                  </Text>
-                  <Text style={styles.proberSubtitle}>
-                    {isAnomalyActive
-                      ? 'Impacto no SLA: Atenção requerida nos recursos monitorados'
-                      : 'Impacto no SLA: Nenhum risco detectado'}
+                    DIAGNOSTICO
                   </Text>
                 </View>
               </View>
@@ -939,12 +920,9 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
                   fontSize: 12,
                   lineHeight: 18,
                   marginTop: 4,
-                  marginBottom: failingContainer || (activeInstance.provider !== 'OCI' && isAnomalyActive) ? 12 : 2,
+                  marginBottom: failingContainer ? 12 : 2,
                 }}
               >
-                <Text style={{ fontWeight: '800', color: '#93C5FD' }}>
-                  Causa Raiz:{' '}
-                </Text>
                 {rootCauseText}
               </Text>
 
@@ -964,19 +942,7 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
                     <Text style={styles.dockerRemediatePrimaryText}>
                       {isRestartingFailing
                         ? `Reiniciando ${failingContainer.name}...`
-                        : 'Reiniciar Container com Falha (Docker Restart)'}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              ) : activeInstance.provider !== 'OCI' && isAnomalyActive ? (
-                <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap' }}>
-                  <TouchableOpacity
-                    style={styles.dockerRemediatePrimaryBtn}
-                    onPress={handleMitigateRootCause}
-                    disabled={isMitigating}
-                  >
-                    <Text style={styles.dockerRemediatePrimaryText}>
-                      {isMitigating ? 'Normalizando...' : 'Normalizar Instância'}
+                        : `Reiniciar ${failingContainer.name}`}
                     </Text>
                   </TouchableOpacity>
                 </View>
@@ -985,15 +951,13 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
           );
         })()}
 
-        {/* Sondagem Ativa de Rede e Portas (Zabbix Prober - Etapa 3.1) */}
+        {/* Portas TCP */}
         <View style={styles.proberCard}>
           <View style={styles.proberHeaderRow}>
             <View style={{ flex: 1, marginRight: 8 }}>
-              <Text style={styles.proberTitle}>
-                SONDAGEM ATIVA DE REDE E PORTAS (ZABBIX PROBER)
-              </Text>
+              <Text style={styles.proberTitle}>PORTAS TCP</Text>
               <Text style={styles.proberSubtitle}>
-                Host Alvo: {networkProbeData?.host || targetIp || '167.234.241.171'}
+                {networkProbeData?.host || targetIp || '-'}
               </Text>
             </View>
             <TouchableOpacity
@@ -1008,7 +972,7 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
               {isProbingNetwork ? (
                 <ActivityIndicator size="small" color="#38BDF8" />
               ) : (
-                <Text style={styles.probeNowBtnText}>Sondar Portas Agora</Text>
+                <Text style={styles.probeNowBtnText}>Sondar</Text>
               )}
             </TouchableOpacity>
           </View>
@@ -1029,7 +993,7 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
                         ]}
                       />
                       <View>
-                        <Text style={styles.probePortNumber}>Porta {p.port}</Text>
+                        <Text style={styles.probePortNumber}>:{p.port}</Text>
                         <Text style={styles.probePortService} numberOfLines={1}>
                           {p.service}
                         </Text>
@@ -1057,16 +1021,14 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
               })}
             </View>
           ) : (
-            <Text style={styles.probeEmptyText}>
-              Toque em "Sondar Portas Agora" para medir a resposta TCP real (:22, :80, :443, :3000, :5432) desta instância.
-            </Text>
+            <Text style={styles.probeEmptyText}>Toque em Sondar para testar portas.</Text>
           )}
         </View>
 
-        {/* Containers Docker Reais no Host da VM OCI */}
+        {/* Containers Docker */}
         {activeInstance.provider === 'OCI' && dockerContainers.length > 0 && (
           <View style={styles.dockerCard}>
-            <Text style={styles.proberTitle}>CONTAINERS DOCKER NO HOST (VM OCI)</Text>
+            <Text style={styles.proberTitle}>CONTAINERS</Text>
             <View style={styles.dockerList}>
               {dockerContainers.map((cnt) => {
                 const statusLower = (cnt.status || '').toLowerCase();
@@ -1164,14 +1126,11 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
           </View>
         )}
 
-        {/* Central de Logs e Auditoria */}
+        {/* Logs */}
         <View style={styles.logsSection}>
           <View style={styles.logsHeaderRow}>
             <View style={{ flex: 1, marginRight: 8 }}>
-              <Text style={styles.logsTitle}>CENTRAL DE LOGS & AUDITORIA</Text>
-              <Text style={styles.logsSub}>
-                {logsData.length} eventos registrados na instância
-              </Text>
+              <Text style={styles.logsTitle}>LOGS ({logsData.length})</Text>
             </View>
 
             <View style={styles.severityPills}>

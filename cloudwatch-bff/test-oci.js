@@ -23,6 +23,7 @@ process.env.CREDENTIALS_ENC_KEY =
   process.env.CREDENTIALS_ENC_KEY || crypto.randomBytes(32).toString('hex');
 process.env.OWNER_USERNAME = process.env.OWNER_USERNAME || 'owner_vm_admin_only';
 process.env.PAIRING_PROPAGATION_RETRIES = '0';
+process.env.AWS_PROPAGATION_RETRIES = '0';
 
 const dbModule = require('./db');
 
@@ -322,10 +323,16 @@ function createInMemoryPgPool() {
     // oci_pairing_sessions: insert
     if (sql.startsWith('INSERT INTO oci_pairing_sessions')) {
       const [id, user_id, code_hash, expires_at] = params;
+      const provider = sql.includes("'AWS'")
+        ? 'AWS'
+        : sql.includes("'GCP'")
+          ? 'GCP'
+          : 'OCI';
       const row = {
         id,
         user_id,
         code_hash,
+        provider,
         status: 'PENDING',
         account_id: null,
         tenancy_name: null,
@@ -350,8 +357,16 @@ function createInMemoryPgPool() {
 
     // oci_pairing_sessions: select by id and user_id
     if (sql.includes('FROM oci_pairing_sessions WHERE id = $1 AND user_id = $2')) {
+      const requiredProv = sql.includes("provider = 'AWS'")
+        ? 'AWS'
+        : sql.includes("provider = 'GCP'")
+          ? 'GCP'
+          : null;
       const found = tables.oci_pairing_sessions.find(
-        (s) => s.id === params[0] && s.user_id === params[1]
+        (s) =>
+          s.id === params[0] &&
+          s.user_id === params[1] &&
+          (!requiredProv || (s.provider || 'OCI') === requiredProv)
       );
       return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
     }
@@ -1085,79 +1100,135 @@ async function runTests() {
     assert.strictEqual(injectionJson.code, 'INVALID_CONTAINER_NAME');
     console.log('  ✓ Bloqueio estrito de caracteres inválidos em /api/telemetry/containers/:name/restart aprovado.');
 
-    // 8. Sprint 3 — Multi-Cloud (US14 AWS + US15 GCP), Ciclo de Vida (US16), Alertas (US17), Auditoria/SLA (US18) e Observabilidade
-    console.log('\n8. Verificando módulos da Sprint 3 (AWS, GCP, Start/Stop/Reboot, Alertas, Auditoria e Observabilidade):');
+    // 8. Sprint 3 — Pareamento 1-Comando Real AWS/GCP (Zero Demo), Acoes, Alertas, Auditoria e Observabilidade
+    console.log('\n8. Verificando AWS/GCP Reais (1-comando), Ciclo de Vida, Alertas, Auditoria e Observabilidade:');
 
-    // 8.1 AWS Connect + Instances + Metrics
-    const awsConnRes = await fetch(`${baseUrl}/api/aws/connect`, {
+    // 8.1 Rejeicao de modo DEMO em AWS e GCP
+    const awsDemoReject = await fetch(`${baseUrl}/api/aws/connect`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${tokenA}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        mode: 'DEMO',
-        region: 'sa-east-1',
-      }),
+      body: JSON.stringify({ mode: 'DEMO', region: 'sa-east-1' }),
     });
-    assert.strictEqual(awsConnRes.status, 200, 'POST /api/aws/connect deve retornar 200');
-    assert.ok(awsConnRes.headers.get('x-trace-id'), 'Header x-trace-id deve estar presente');
-    assert.ok(awsConnRes.headers.get('x-response-time-ms'), 'Header x-response-time-ms deve estar presente');
+    assert.strictEqual(awsDemoReject.status, 400, 'POST /api/aws/connect DEMO deve ser rejeitado com 400');
+    assert.ok(awsDemoReject.headers.get('x-trace-id'), 'Header x-trace-id deve estar presente');
+    assert.ok(awsDemoReject.headers.get('x-response-time-ms'), 'Header x-response-time-ms deve estar presente');
 
-    const awsInstRes = await fetch(`${baseUrl}/api/aws/instances`, {
-      headers: { Authorization: `Bearer ${tokenA}` },
-    });
-    const awsInstJson = await awsInstRes.json();
-    assert.strictEqual(awsInstJson.success, true);
-    assert.ok(Array.isArray(awsInstJson.instances) && awsInstJson.instances.length >= 1);
-    const awsFirstId = awsInstJson.instances[0].id;
-    console.log(`  ✓ AWS conectada e normalizada (${awsInstJson.instances.length} instâncias EC2).`);
-
-    // 8.2 GCP Connect + Instances
-    const gcpConnRes = await fetch(`${baseUrl}/api/gcp/connect`, {
+    const gcpDemoReject = await fetch(`${baseUrl}/api/gcp/connect`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${tokenA}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        projectId: 'cloudwatch-fatec-prd',
-        zone: 'southamerica-east1-b',
-        mode: 'DEMO',
-      }),
+      body: JSON.stringify({ projectId: 'cloudwatch-fatec-prd', zone: 'southamerica-east1-b', mode: 'DEMO' }),
     });
-    assert.strictEqual(gcpConnRes.status, 200, 'POST /api/gcp/connect deve retornar 200');
+    assert.strictEqual(gcpDemoReject.status, 400, 'POST /api/gcp/connect DEMO deve ser rejeitado com 400');
 
-    const gcpInstRes = await fetch(`${baseUrl}/api/gcp/instances`, {
+    // 8.2 AWS 1-comando: POST /api/aws/pairing + GET /p/aws/:code + rejeicao de credencial falsa em POST /api/aws/pair/:code
+    const awsPairInit = await fetch(`${baseUrl}/api/aws/pairing`, {
+      method: 'POST',
       headers: { Authorization: `Bearer ${tokenA}` },
     });
-    const gcpInstJson = await gcpInstRes.json();
-    assert.strictEqual(gcpInstJson.success, true);
-    assert.ok(Array.isArray(gcpInstJson.instances) && gcpInstJson.instances.length >= 1);
-    console.log(`  ✓ GCP conectado e normalizado (${gcpInstJson.instances.length} instâncias Compute Engine).`);
+    assert.strictEqual(awsPairInit.status, 201);
+    const awsPairData = await awsPairInit.json();
+    assert.ok(awsPairData.command && awsPairData.command.includes('/p/aws/'));
 
-    // 8.3 Ação remota STOP e START com gravação em audit_logs (US16)
-    const stopRes = await fetch(
-      `${baseUrl}/api/instances/AWS/${encodeURIComponent(awsFirstId)}/action`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${tokenA}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          action: 'STOP',
-          instanceName: 'aws-ec2-api-gateway-prd',
-        }),
-      }
-    );
-    assert.strictEqual(stopRes.status, 200, 'POST /api/instances/AWS/:id/action (STOP) deve retornar 200');
-    const stopJson = await stopRes.json();
-    assert.strictEqual(stopJson.lifecycleState, 'STOPPED');
-    assert.ok(stopJson.traceId, 'Resposta da ação deve retornar traceId');
-    console.log('  ✓ Ciclo de vida remoto (STOP -> STOPPED) executado com sucesso.');
+    const awsScriptRes = await fetch(`${baseUrl}/p/aws/${awsPairData.code}`);
+    assert.strictEqual(awsScriptRes.status, 200);
+    assert.ok((awsScriptRes.headers.get('content-type') || '').includes('text/x-shellscript'));
+    const awsScript = await awsScriptRes.text();
+    assert.ok(awsScript.includes('cloudwatch-mobile-bff') && awsScript.includes('AmazonEC2FullAccess'));
+    assert.ok(awsScript.includes('CloudWatchReadOnlyAccess') && awsScript.includes('Conectado com sucesso. Volte ao aplicativo.'));
 
-    // 8.4 Regras de Alerta + Disparo de Teste + Ack (US17)
+    const awsBadPair = await fetch(`${baseUrl}/api/aws/pair/${awsPairData.code}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accessKeyId: 'INVALIDKEY',
+        secretAccessKey: 'short',
+        region: 'us-east-1',
+      }),
+    });
+    assert.strictEqual(awsBadPair.status, 400, 'Credencial AWS malformada deve ser recusada sem salvar');
+    const awsReuse = await fetch(`${baseUrl}/api/aws/pair/${awsPairData.code}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.strictEqual(awsReuse.status, 409, 'Codigo AWS usado deve bloquear reuso com 409');
+    console.log('  ✓ AWS 1-comando (pairing + script bash CloudShell + validacao estrita) aprovado.');
+
+    // 8.3 GCP 1-comando: POST /api/gcp/pairing + GET /p/gcp/:code + rejeicao de JSON invalido em POST /api/gcp/pair/:code
+    const gcpPairInit = await fetch(`${baseUrl}/api/gcp/pairing`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.strictEqual(gcpPairInit.status, 201);
+    const gcpPairData = await gcpPairInit.json();
+    assert.ok(gcpPairData.command && gcpPairData.command.includes('/p/gcp/'));
+
+    const gcpScriptRes = await fetch(`${baseUrl}/p/gcp/${gcpPairData.code}`);
+    assert.strictEqual(gcpScriptRes.status, 200);
+    const gcpScript = await gcpScriptRes.text();
+    assert.ok(gcpScript.includes('compute.googleapis.com') && gcpScript.includes('monitoring.googleapis.com'));
+    assert.ok(gcpScript.includes('cloudwatch-bff') && gcpScript.includes("trap 'rm -f"));
+    assert.ok(gcpScript.includes('Conectado com sucesso. Volte ao aplicativo.'));
+
+    const gcpBadPair = await fetch(`${baseUrl}/api/gcp/pair/${gcpPairData.code}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId: 'meu-projeto', zone: 'southamerica-east1-b', serviceAccountJson: '{}' }),
+    });
+    assert.strictEqual(gcpBadPair.status, 400, 'Service Account GCP invalida deve ser recusada sem salvar');
+
+    const accAfterBad = await fetch(`${baseUrl}/api/accounts`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    const accAfterBadJson = await accAfterBad.json();
+    assert.strictEqual(accAfterBadJson.awsAccount, null, 'Nenhuma conta AWS deve ser salva apos erro');
+    assert.strictEqual(accAfterBadJson.gcpAccount, null, 'Nenhuma conta GCP deve ser salva apos erro');
+    console.log('  ✓ GCP 1-comando (pairing + script gcloud + zero contas falsas salvas) aprovado.');
+
+    // 8.4 Ação remota STOP em AWS com stub controlado e gravação em audit_logs (US16)
+    const awsSvcMod = require('./awsService');
+    const origAwsAction = awsSvcMod.executeAwsInstanceAction;
+    awsSvcMod.executeAwsInstanceAction = async (_uid, instanceId, action) => ({
+      ok: true,
+      simulated: false,
+      source: 'LIVE_AWS',
+      provider: 'AWS',
+      instanceId,
+      action,
+      lifecycleState: action === 'STOP' ? 'STOPPING' : 'RUNNING',
+      details: `EC2 ${action} executado em us-east-1.`,
+    });
+    try {
+      const stopRes = await fetch(
+        `${baseUrl}/api/instances/AWS/${encodeURIComponent('i-08f92c41ab7e3011d')}/action`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tokenA}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            action: 'STOP',
+            instanceName: 'aws-ec2-api-gateway-prd',
+          }),
+        }
+      );
+      assert.strictEqual(stopRes.status, 200, 'POST /api/instances/AWS/:id/action (STOP) deve retornar 200');
+      const stopJson = await stopRes.json();
+      assert.strictEqual(stopJson.lifecycleState, 'STOPPING');
+      assert.ok(stopJson.traceId, 'Resposta da ação deve retornar traceId');
+    } finally {
+      awsSvcMod.executeAwsInstanceAction = origAwsAction;
+    }
+    console.log('  ✓ Ciclo de vida remoto (STOP) executado e auditado com sucesso.');
+
+    // 8.5 Regras de Alerta + Disparo de Teste + Ack (US17)
     const rulesRes = await fetch(`${baseUrl}/api/alerts/rules`, {
       headers: { Authorization: `Bearer ${tokenA}` },
     });
@@ -1189,14 +1260,14 @@ async function runTests() {
     assert.strictEqual(ackJson.alert.acknowledged, true);
     console.log('  ✓ Motor de regras de alerta, disparo crítico e reconhecimento (ACK) aprovados.');
 
-    // 8.5 Trilha de Auditoria, SLA Summary e Observabilidade (US18 & Módulo 6)
+    // 8.6 Trilha de Auditoria (PDF), SLA Summary e Observabilidade (US18 & Módulo 6)
     await fetch(`${baseUrl}/api/audit/export-event`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${tokenA}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ format: 'CSV', provider: 'AWS' }),
+      body: JSON.stringify({ format: 'PDF', provider: 'OCI' }),
     });
 
     const auditLogsRes = await fetch(`${baseUrl}/api/audit/logs?provider=ALL`, {
@@ -1288,7 +1359,7 @@ async function runTests() {
     assert.strictEqual(replayRes.status, 401, 'Replay de challenge deve retornar 401');
     console.log('  ✓ Passwordless Enroll + Challenge-Response HMAC-SHA256 + Anti-Replay aprovados.');
 
-    // 9.3 Setup 2FA TOTP + QR Code + Verify Setup + 6 Backup Codes
+    // 9.3 Setup 2FA TOTP sem QR Code + Verify Setup + 6 Backup Codes
     const setup2faRes = await fetch(`${baseUrl}/api/auth/2fa/setup`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${tokenA}` },
@@ -1296,7 +1367,9 @@ async function runTests() {
     assert.strictEqual(setup2faRes.status, 200);
     const setup2faJson = await setup2faRes.json();
     assert.ok(setup2faJson.secret && setup2faJson.otpauthUrl.startsWith('otpauth://totp/CloudWatch:'));
-    assert.ok(setup2faJson.qrCodeDataUrl && setup2faJson.qrCodeDataUrl.startsWith('data:image/png;base64,'));
+    assert.strictEqual(setup2faJson.issuer, 'CloudWatch');
+    assert.ok(setup2faJson.accountName);
+    assert.strictEqual(setup2faJson.qrCodeDataUrl, undefined, 'Setup 2FA nao deve retornar qrCodeDataUrl');
 
     const currentOtp = totpService.generateCurrentTotpCode(setup2faJson.secret);
     const verifySetupRes = await fetch(`${baseUrl}/api/auth/2fa/verify-setup`, {
