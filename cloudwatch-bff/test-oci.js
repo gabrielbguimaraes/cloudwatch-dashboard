@@ -24,6 +24,9 @@ process.env.CREDENTIALS_ENC_KEY =
 process.env.OWNER_USERNAME = process.env.OWNER_USERNAME || 'owner_vm_admin_only';
 process.env.PAIRING_PROPAGATION_RETRIES = '0';
 process.env.AWS_PROPAGATION_RETRIES = '0';
+process.env.AWS_PROPAGATION_DELAY_MS = '0';
+process.env.GCP_PROPAGATION_RETRIES = '0';
+process.env.GCP_PROPAGATION_DELAY_MS = '0';
 
 const dbModule = require('./db');
 
@@ -438,26 +441,25 @@ function createInMemoryPgPool() {
     if (sql.startsWith('INSERT INTO cloud_accounts')) {
       if (sql.includes("VALUES ($1, $2, 'AWS'") || sql.includes("VALUES ($1, $2, 'GCP'")) {
         const provider = sql.includes("'AWS'") ? 'AWS' : 'GCP';
-        const [
-          id,
-          master_user_id,
-          auth_mode,
-          account_identifier,
-          tenancy_name,
-          region,
-          subscribed_regions,
-          encrypted_credentials,
-        ] = params;
+        const hasPermParam = sql.includes('permission_status, encrypted_credentials') && sql.includes('$8');
+        const id = params[0];
+        const master_user_id = params[1];
+        const account_identifier = params[2];
+        const tenancy_name = params[3];
+        const region = params[4];
+        const subscribed_regions = params[5];
+        const permission_status = hasPermParam ? params[6] : 'OK';
+        const encrypted_credentials = hasPermParam ? params[7] : params[6];
         const row = {
           id,
           master_user_id,
           provider,
-          auth_mode,
+          auth_mode: 'USER_API_KEY',
           account_identifier,
           tenancy_name,
           region,
           subscribed_regions: JSON.parse(subscribed_regions || '[]'),
-          permission_status: 'OK',
+          permission_status,
           encrypted_credentials,
           biometrics_enabled: false,
           created_at: new Date(),
@@ -504,6 +506,26 @@ function createInMemoryPgPool() {
         target.tenancy_name = tenancy_name;
         target.region = region;
         target.subscribed_regions = JSON.parse(subscribed_regions || '[]');
+        target.encrypted_credentials = encrypted_credentials;
+      }
+      return { rows: target ? [target] : [], rowCount: target ? 1 : 0 };
+    }
+
+    if (sql.startsWith("UPDATE cloud_accounts SET auth_mode = 'USER_API_KEY'")) {
+      const hasPermParam = sql.includes('permission_status = $5');
+      const [account_identifier, tenancy_name, region, subscribed_regions] = params;
+      const permission_status = hasPermParam ? params[4] : 'OK';
+      const encrypted_credentials = hasPermParam ? params[5] : params[4];
+      const id = hasPermParam ? params[6] : params[5];
+      const uid = hasPermParam ? params[7] : params[6];
+      const target = tables.cloud_accounts.find((a) => a.id === id && a.master_user_id === uid);
+      if (target) {
+        target.auth_mode = 'USER_API_KEY';
+        target.account_identifier = account_identifier;
+        target.tenancy_name = tenancy_name;
+        target.region = region;
+        target.subscribed_regions = JSON.parse(subscribed_regions || '[]');
+        target.permission_status = permission_status;
         target.encrypted_credentials = encrypted_credentials;
       }
       return { rows: target ? [target] : [], rowCount: target ? 1 : 0 };
@@ -1189,7 +1211,113 @@ async function runTests() {
     const accAfterBadJson = await accAfterBad.json();
     assert.strictEqual(accAfterBadJson.awsAccount, null, 'Nenhuma conta AWS deve ser salva apos erro');
     assert.strictEqual(accAfterBadJson.gcpAccount, null, 'Nenhuma conta GCP deve ser salva apos erro');
-    console.log('  ✓ GCP 1-comando (pairing + script gcloud + zero contas falsas salvas) aprovado.');
+
+    // 8.3b GCP OAuth2 validacao com retry + tolerancia a 403 (sem billing) e aggregated/instances multi-zona
+    const gcpSvcMod = require('./gcpService');
+    const prevGcpRetries = process.env.GCP_PROPAGATION_RETRIES;
+    process.env.GCP_PROPAGATION_RETRIES = '2';
+    process.env.GCP_PROPAGATION_DELAY_MS = '0';
+    let tokenAttempts = 0;
+    let gceMode = 'BILLING_403';
+    gcpSvcMod._setGoogleAuthForTest(
+      class FakeGoogleAuth {
+        async getClient() {
+          return {
+            async getAccessToken() {
+              tokenAttempts += 1;
+              if (tokenAttempts === 1) {
+                throw new Error('Transient IAM propagation');
+              }
+              return { token: 'fake-oauth2-access-token' };
+            },
+            async request({ url }) {
+              if (url.includes('/aggregated/instances')) {
+                if (gceMode === 'BILLING_403') {
+                  const err = new Error('Compute Engine API has not been used or billing is disabled.');
+                  err.response = { status: 403 };
+                  throw err;
+                }
+                return {
+                  data: {
+                    items: {
+                      'zones/us-central1-a': {
+                        instances: [
+                          {
+                            id: '9001',
+                            name: 'vm-gen-lang-1',
+                            zone: 'https://www.googleapis.com/compute/v1/projects/gen-lang-client-123/zones/us-central1-a',
+                            machineType: 'zones/us-central1-a/machineTypes/e2-small',
+                            status: 'RUNNING',
+                          },
+                        ],
+                      },
+                    },
+                  },
+                };
+              }
+              return { data: { timeSeries: [] } };
+            },
+          };
+        }
+      }
+    );
+
+    const fakeSaJson = JSON.stringify({
+      type: 'service_account',
+      project_id: 'gen-lang-client-12345',
+      client_email: 'cloudwatch-bff@gen-lang-client-12345.iam.gserviceaccount.com',
+      private_key: '-----BEGIN PRIVATE KEY-----\nFAKEKEYDATA\n-----END PRIVATE KEY-----\n',
+    });
+
+    try {
+      const gcpPairNoBillingRes = await fetch(`${baseUrl}/api/gcp/connect`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          projectId: 'gen-lang-client-12345',
+          zone: 'southamerica-east1-b',
+          serviceAccountJson: fakeSaJson,
+        }),
+      });
+      assert.strictEqual(
+        gcpPairNoBillingRes.status,
+        200,
+        'OAuth2 valido deve aceitar projeto GCP mesmo quando Compute Engine retorna 403 (sem billing)'
+      );
+      const gcpPairNoBillingJson = await gcpPairNoBillingRes.json();
+      assert.strictEqual(gcpPairNoBillingJson.permissionStatus, 'BILLING_DISABLED');
+      assert.strictEqual(tokenAttempts, 2, 'Deve realizar retry ate obter access_token OAuth2');
+
+      const listNoBillingRes = await fetch(`${baseUrl}/api/gcp/instances`, {
+        headers: { Authorization: `Bearer ${tokenA}` },
+      });
+      assert.strictEqual(listNoBillingRes.status, 200, 'GET /api/gcp/instances com 403 deve retornar 200 vazio');
+      const listNoBillingJson = await listNoBillingRes.json();
+      assert.deepStrictEqual(listNoBillingJson.instances, []);
+      assert.strictEqual(listNoBillingJson.permissionStatus, 'BILLING_DISABLED');
+
+      gceMode = 'AGGREGATED_OK';
+      const listAggRes = await fetch(`${baseUrl}/api/gcp/instances`, {
+        headers: { Authorization: `Bearer ${tokenA}` },
+      });
+      assert.strictEqual(listAggRes.status, 200);
+      const listAggJson = await listAggRes.json();
+      assert.strictEqual(listAggJson.instances.length, 1);
+      assert.strictEqual(listAggJson.instances[0].region, 'us-central1-a');
+      assert.strictEqual(listAggJson.instances[0].name, 'vm-gen-lang-1');
+
+      await fetch(`${baseUrl}/api/accounts/provider/GCP`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${tokenA}` },
+      });
+    } finally {
+      gcpSvcMod._setGoogleAuthForTest(null);
+      process.env.GCP_PROPAGATION_RETRIES = prevGcpRetries;
+    }
+    console.log('  ✓ GCP 1-comando (pairing + OAuth2 retry + tolerancia 403 sem billing + aggregated/instances) aprovado.');
 
     // 8.4 Ação remota STOP em AWS com stub controlado e gravação em audit_logs (US16)
     const awsSvcMod = require('./awsService');

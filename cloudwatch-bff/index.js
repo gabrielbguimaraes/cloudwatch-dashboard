@@ -3763,7 +3763,7 @@ fi
 SA_NAME="cloudwatch-bff"
 SA_EMAIL="\${SA_NAME}@\${PROJECT_ID}.iam.gserviceaccount.com"
 
-gcloud services enable compute.googleapis.com monitoring.googleapis.com --project="$PROJECT_ID" --quiet
+gcloud services enable compute.googleapis.com monitoring.googleapis.com --project="$PROJECT_ID" --quiet >/dev/null 2>&1 || true
 
 if ! gcloud iam service-accounts describe "$SA_EMAIL" --project="$PROJECT_ID" >/dev/null 2>&1; then
   gcloud iam service-accounts create "$SA_NAME" --display-name="CloudWatch Mobile BFF" --project="$PROJECT_ID" --quiet
@@ -4220,13 +4220,14 @@ app.post('/api/gcp/pair/:code', pairingRateLimiter, async (req, res) => {
            tenancy_name = $2,
            region = $3,
            instance_count = $4,
-           permission_status = 'OK'
-       WHERE id = $5;`,
+           permission_status = $5
+       WHERE id = $6;`,
       [
         saved.account.id,
         saved.projectId,
         saved.zone,
         saved.instanceCount || 0,
+        saved.permissionStatus || 'OK',
         pairingSession.id,
       ]
     );
@@ -4248,6 +4249,8 @@ app.post('/api/gcp/pair/:code', pairingRateLimiter, async (req, res) => {
       projectId: saved.projectId,
       zone: saved.zone,
       instanceCount: saved.instanceCount || 0,
+      permissionStatus: saved.permissionStatus || 'OK',
+      warning: saved.warning || null,
       message: 'Projeto GCP conectado com sucesso.',
     });
   } catch (err) {
@@ -4331,6 +4334,8 @@ app.post('/api/aws/connect', requireAuth, async (req, res) => {
     return res.json({
       success: true,
       mode: saved.mode,
+      permissionStatus: saved.permissionStatus || 'OK',
+      warning: saved.warning || null,
       account: serializeAccountRow(saved.account),
     });
   } catch (err) {
@@ -4406,6 +4411,8 @@ app.post('/api/gcp/connect', requireAuth, async (req, res) => {
     return res.json({
       success: true,
       mode: saved.mode,
+      permissionStatus: saved.permissionStatus || 'OK',
+      warning: saved.warning || null,
       account: serializeAccountRow(saved.account),
     });
   } catch (err) {

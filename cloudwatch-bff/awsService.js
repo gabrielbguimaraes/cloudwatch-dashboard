@@ -96,6 +96,7 @@ async function validateAwsCredentialsLive(payload) {
   }
 
   const maxRetries = Math.max(0, Number(process.env.AWS_PROPAGATION_RETRIES ?? 3));
+  const delayMs = Math.max(0, Number(process.env.AWS_PROPAGATION_DELAY_MS ?? 3000));
   const ec2 = new EC2Client({
     region: input.region,
     credentials: {
@@ -128,7 +129,9 @@ async function validateAwsCredentialsLive(payload) {
     } catch (err) {
       lastErr = err;
       if (attempt < maxRetries && isAwsPropagationRetryable(err)) {
-        await new Promise((r) => setTimeout(r, 4000));
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
         continue;
       }
       break;
@@ -497,6 +500,7 @@ async function executeAwsInstanceAction(userId, instanceId, action) {
 
 module.exports = {
   validateAwsInput,
+  validateAwsCredentials: validateAwsCredentialsLive,
   validateAwsCredentialsLive,
   saveAwsAccountForUser,
   listAwsInstancesForUser,

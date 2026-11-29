@@ -10,6 +10,12 @@ const { GoogleAuth } = require('google-auth-library');
 const { pool } = require('./db');
 const { encryptCredentials, decryptCredentials } = require('./ociClient');
 
+let GoogleAuthCtor = GoogleAuth;
+
+function _setGoogleAuthForTest(customCtor) {
+  GoogleAuthCtor = customCtor || GoogleAuth;
+}
+
 const GCP_PROJECT_REGEX = /^[a-z][a-z0-9-]{4,29}$/;
 const GCP_ZONE_REGEX = /^[a-z]+-[a-z]+\d+-[a-z]$/;
 
@@ -112,7 +118,7 @@ function validateGcpInput({ projectId, zone, serviceAccountJson, mode } = {}) {
 }
 
 async function createGcpAuthorizedClient(ctx) {
-  const auth = new GoogleAuth({
+  const auth = new GoogleAuthCtor({
     credentials: {
       client_email: ctx.clientEmail,
       private_key: ctx.privateKey,
@@ -121,6 +127,25 @@ async function createGcpAuthorizedClient(ctx) {
     scopes: ['https://www.googleapis.com/auth/cloud-platform'],
   });
   return auth.getClient();
+}
+
+function extractAggregatedGcpInstances(data, fallbackZone) {
+  const itemsByScope = (data && data.items) || {};
+  const results = [];
+  for (const [scopeKey, scopeVal] of Object.entries(itemsByScope)) {
+    const scopeInstances = Array.isArray(scopeVal && scopeVal.instances)
+      ? scopeVal.instances
+      : [];
+    const scopeZone = String(scopeKey || '').startsWith('zones/')
+      ? String(scopeKey).slice('zones/'.length)
+      : '';
+    for (const inst of scopeInstances) {
+      const zoneParts = String(inst.zone || '').split('/').filter(Boolean);
+      const instZone = zoneParts[zoneParts.length - 1] || scopeZone || fallbackZone;
+      results.push({ inst, zone: instZone });
+    }
+  }
+  return results;
 }
 
 async function validateGcpCredentialsLive(payload) {
@@ -132,34 +157,76 @@ async function validateGcpCredentialsLive(payload) {
     throw err;
   }
 
-  try {
-    const client = await createGcpAuthorizedClient(input);
-    const computeUrl = `https://compute.googleapis.com/compute/v1/projects/${encodeURIComponent(
-      input.projectId
-    )}/zones/${encodeURIComponent(input.zone)}/instances`;
-    const gceRes = await client.request({ url: computeUrl, method: 'GET', timeout: 10000 });
-    const rawItems = (gceRes.data && gceRes.data.items) || [];
+  const maxRetries = Math.max(0, Number(process.env.GCP_PROPAGATION_RETRIES ?? 4));
+  const delayMs = Math.max(0, Number(process.env.GCP_PROPAGATION_DELAY_MS ?? 3000));
 
-    return {
-      ok: true,
-      projectId: input.projectId,
-      zone: input.zone,
-      clientEmail: input.clientEmail,
-      privateKey: input.privateKey,
-      instanceCount: rawItems.length,
-    };
-  } catch (err) {
-    const status = Number(err?.response?.status || err?.status || 0);
-    const isPerm = status === 403;
+  let authorizedClient = null;
+  let lastTokenErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const client = await createGcpAuthorizedClient(input);
+      const tokenRes = await client.getAccessToken();
+      const accessToken = typeof tokenRes === 'string' ? tokenRes : tokenRes && tokenRes.token;
+      if (!accessToken || typeof accessToken !== 'string') {
+        const tokenErr = new Error('OAuth2 nao retornou access_token valido para a Service Account.');
+        tokenErr.code = 'GCP_EMPTY_ACCESS_TOKEN';
+        throw tokenErr;
+      }
+      authorizedClient = client;
+      break;
+    } catch (err) {
+      lastTokenErr = err;
+      if (attempt < maxRetries) {
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+        continue;
+      }
+    }
+  }
+
+  if (!authorizedClient) {
     const outErr = new Error(
-      isPerm
-        ? 'Service Account sem permissao no Compute Engine (compute.instances.list) ou API desativada.'
-        : 'Credenciais Google Cloud rejeitadas ou projeto/zona inacessiveis.'
+      (lastTokenErr && lastTokenErr.message) ||
+        'Credenciais Google Cloud rejeitadas pelo servidor OAuth2 (client_email ou private_key invalidos).'
     );
-    outErr.statusCode = isPerm ? 403 : 401;
-    outErr.code = isPerm ? 'GCP_PERMISSION_DENIED' : 'GCP_INVALID_CREDENTIALS';
+    outErr.statusCode = 401;
+    outErr.code = 'GCP_INVALID_CREDENTIALS';
     throw outErr;
   }
+
+  // OAuth2 emitiu access_token valido: credenciais sao 100% autenticas.
+  // Sondagem opcional ao Compute Engine nao invalida o pareamento caso falte billing (403) ou API (404).
+  let instanceCount = 0;
+  let permissionStatus = 'OK';
+  let warning = null;
+  try {
+    const aggregatedUrl = `https://compute.googleapis.com/compute/v1/projects/${encodeURIComponent(
+      input.projectId
+    )}/aggregated/instances`;
+    const gceRes = await authorizedClient.request({ url: aggregatedUrl, method: 'GET', timeout: 8000 });
+    instanceCount = extractAggregatedGcpInstances(gceRes.data, input.zone).length;
+  } catch (probeErr) {
+    const status = Number(probeErr?.response?.status || probeErr?.status || 0);
+    if (status === 403 || status === 404) {
+      permissionStatus = 'BILLING_DISABLED';
+      warning =
+        status === 403
+          ? 'Service Account autenticada via OAuth2, mas Compute Engine retornou 403 (faturamento inativo ou API Compute nao habilitada).'
+          : 'Service Account autenticada via OAuth2; Compute Engine retornou 404 para o projeto informado.';
+    }
+  }
+
+  return {
+    ok: true,
+    projectId: input.projectId,
+    zone: input.zone,
+    clientEmail: input.clientEmail,
+    privateKey: input.privateKey,
+    instanceCount,
+    permissionStatus,
+    warning,
+  };
 }
 
 function normalizeGcpInstanceItem(raw, zone, source) {
@@ -228,6 +295,8 @@ async function saveGcpAccountForUser(userId, payload) {
     [userId]
   );
 
+  const permissionStatus = validated.permissionStatus || 'OK';
+
   let savedRow;
   if (existing.rows.length > 0) {
     const upd = await pool.query(
@@ -237,15 +306,16 @@ async function saveGcpAccountForUser(userId, payload) {
            tenancy_name = $2,
            region = $3,
            subscribed_regions = $4::jsonb,
-           permission_status = 'OK',
-           encrypted_credentials = $5
-       WHERE id = $6 AND master_user_id = $7
+           permission_status = $5,
+           encrypted_credentials = $6
+       WHERE id = $7 AND master_user_id = $8
        RETURNING id, provider, auth_mode, account_identifier, tenancy_name, region, subscribed_regions, permission_status, biometrics_enabled, created_at;`,
       [
         validated.clientEmail,
         validated.projectId,
         validated.zone,
         JSON.stringify([validated.zone]),
+        permissionStatus,
         cipherPayload,
         existing.rows[0].id,
         userId,
@@ -259,7 +329,7 @@ async function saveGcpAccountForUser(userId, payload) {
          id, master_user_id, provider, auth_mode, account_identifier, tenancy_name,
          region, subscribed_regions, permission_status, encrypted_credentials, biometrics_enabled, created_at
        )
-       VALUES ($1, $2, 'GCP', 'USER_API_KEY', $3, $4, $5, $6::jsonb, 'OK', $7, FALSE, NOW())
+       VALUES ($1, $2, 'GCP', 'USER_API_KEY', $3, $4, $5, $6::jsonb, $7, $8, FALSE, NOW())
        RETURNING id, provider, auth_mode, account_identifier, tenancy_name, region, subscribed_regions, permission_status, biometrics_enabled, created_at;`,
       [
         accId,
@@ -268,6 +338,7 @@ async function saveGcpAccountForUser(userId, payload) {
         validated.projectId,
         validated.zone,
         JSON.stringify([validated.zone]),
+        permissionStatus,
         cipherPayload,
       ]
     );
@@ -280,6 +351,8 @@ async function saveGcpAccountForUser(userId, payload) {
     projectId: validated.projectId,
     zone: validated.zone,
     instanceCount: validated.instanceCount,
+    permissionStatus,
+    warning: validated.warning || null,
   };
 }
 
@@ -324,33 +397,58 @@ async function listGcpInstancesForUser(userId) {
   const client = await createGcpAuthorizedClient(ctx);
   const computeUrl = `https://compute.googleapis.com/compute/v1/projects/${encodeURIComponent(
     ctx.projectId
-  )}/zones/${encodeURIComponent(ctx.zone)}/instances`;
-  const gceRes = await client.request({ url: computeUrl, method: 'GET', timeout: 10000 });
-  const rawItems = (gceRes.data && gceRes.data.items) || [];
+  )}/aggregated/instances`;
 
-  const cpuByInstanceId = new Map();
+  let gceRes;
   try {
-    const endIso = new Date().toISOString();
-    const startIso = new Date(Date.now() - 20 * 60 * 1000).toISOString();
-    const filter = encodeURIComponent(
-      'metric.type="compute.googleapis.com/instance/cpu/utilization"'
-    );
-    const monUrl = `https://monitoring.googleapis.com/v3/projects/${encodeURIComponent(
-      ctx.projectId
-    )}/timeSeries?filter=${filter}&interval.startTime=${startIso}&interval.endTime=${endIso}`;
-    const monRes = await client.request({ url: monUrl, method: 'GET', timeout: 8000 });
-    for (const ts of (monRes.data && monRes.data.timeSeries) || []) {
-      const instId = ts.resource && ts.resource.labels && ts.resource.labels.instance_id;
-      const pt = ts.points && ts.points[0] && ts.points[0].value;
-      if (instId && pt && typeof pt.doubleValue === 'number') {
-        cpuByInstanceId.set(String(instId), Number((pt.doubleValue * 100).toFixed(1)));
-      }
+    gceRes = await client.request({ url: computeUrl, method: 'GET', timeout: 10000 });
+  } catch (gceErr) {
+    const status = Number(gceErr?.response?.status || gceErr?.status || 0);
+    if (status === 403 || status === 404) {
+      return {
+        source: 'LIVE_GCP',
+        fallback: false,
+        mode: 'LIVE',
+        projectId: ctx.projectId,
+        zone: ctx.zone,
+        instances: [],
+        permissionStatus: status === 403 ? 'BILLING_DISABLED' : 'API_DISABLED',
+        warning:
+          status === 403
+            ? 'Compute Engine retornou 403 (projeto sem faturamento ativo ou API Compute desativada).'
+            : 'Nenhuma instancia encontrada ou API Compute Engine nao inicializada (HTTP 404).',
+      };
     }
-  } catch (_monErr) {
-    // Cloud Monitoring opcional se nao houver metricas recentes
+    throw gceErr;
   }
 
-  const mapped = rawItems.map((inst) => {
+  const rawEntries = extractAggregatedGcpInstances(gceRes.data, ctx.zone);
+
+  const cpuByInstanceId = new Map();
+  if (rawEntries.length > 0) {
+    try {
+      const endIso = new Date().toISOString();
+      const startIso = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+      const filter = encodeURIComponent(
+        'metric.type="compute.googleapis.com/instance/cpu/utilization"'
+      );
+      const monUrl = `https://monitoring.googleapis.com/v3/projects/${encodeURIComponent(
+        ctx.projectId
+      )}/timeSeries?filter=${filter}&interval.startTime=${startIso}&interval.endTime=${endIso}`;
+      const monRes = await client.request({ url: monUrl, method: 'GET', timeout: 8000 });
+      for (const ts of (monRes.data && monRes.data.timeSeries) || []) {
+        const instId = ts.resource && ts.resource.labels && ts.resource.labels.instance_id;
+        const pt = ts.points && ts.points[0] && ts.points[0].value;
+        if (instId && pt && typeof pt.doubleValue === 'number') {
+          cpuByInstanceId.set(String(instId), Number((pt.doubleValue * 100).toFixed(1)));
+        }
+      }
+    } catch (_monErr) {
+      // Cloud Monitoring opcional se nao houver metricas recentes ou billing ativo
+    }
+  }
+
+  const mapped = rawEntries.map(({ inst, zone: instZone }) => {
     const machineParts = String(inst.machineType || '').split('/');
     const machineShape = machineParts[machineParts.length - 1] || 'e2-medium';
     const netIf = (inst.networkInterfaces && inst.networkInterfaces[0]) || {};
@@ -370,7 +468,7 @@ async function listGcpInstancesForUser(userId) {
         publicIp: accessCfg.natIP || null,
         privateIp: netIf.networkIP || null,
       },
-      ctx.zone,
+      instZone || ctx.zone,
       'LIVE_GCP'
     );
   });
@@ -382,6 +480,7 @@ async function listGcpInstancesForUser(userId) {
     projectId: ctx.projectId,
     zone: ctx.zone,
     instances: mapped,
+    permissionStatus: 'OK',
   };
 }
 
@@ -445,9 +544,26 @@ async function executeGcpInstanceAction(userId, instanceId, action) {
   const ctx = await getGcpAccountContext(userId);
   try {
     const client = await createGcpAuthorizedClient(ctx);
+    let targetZone = ctx.zone;
+    try {
+      const aggUrl = `https://compute.googleapis.com/compute/v1/projects/${encodeURIComponent(
+        ctx.projectId
+      )}/aggregated/instances`;
+      const aggRes = await client.request({ url: aggUrl, method: 'GET', timeout: 8000 });
+      const entries = extractAggregatedGcpInstances(aggRes.data, ctx.zone);
+      const match = entries.find(
+        ({ inst }) => inst.name === instanceId || String(inst.id) === instanceId
+      );
+      if (match && match.zone) {
+        targetZone = match.zone;
+      }
+    } catch (_zoneLookupErr) {
+      // Fallback para zona padrao da conta
+    }
+
     const actionUrl = `https://compute.googleapis.com/compute/v1/projects/${encodeURIComponent(
       ctx.projectId
-    )}/zones/${encodeURIComponent(ctx.zone)}/instances/${encodeURIComponent(
+    )}/zones/${encodeURIComponent(targetZone)}/instances/${encodeURIComponent(
       instanceId
     )}/${gceVerb}`;
 
@@ -467,7 +583,7 @@ async function executeGcpInstanceAction(userId, instanceId, action) {
       instanceId,
       action: normalizedAction,
       lifecycleState: nextState,
-      details: `Compute Engine ${gceVerb} executado no projeto ${ctx.projectId} (${ctx.zone}).`,
+      details: `Compute Engine ${gceVerb} executado no projeto ${ctx.projectId} (${targetZone}).`,
     };
   } catch (gceErr) {
     const err = new Error(gceErr.message || `Falha ao executar ${normalizedAction} no Google Cloud.`);
@@ -479,9 +595,13 @@ async function executeGcpInstanceAction(userId, instanceId, action) {
 
 module.exports = {
   validateGcpInput,
+  validateGcpCredentials: validateGcpCredentialsLive,
   validateGcpCredentialsLive,
   saveGcpAccountForUser,
+  listGcpInstances: listGcpInstancesForUser,
   listGcpInstancesForUser,
   getGcpInstanceMetrics,
   executeGcpInstanceAction,
+  extractAggregatedGcpInstances,
+  _setGoogleAuthForTest,
 };

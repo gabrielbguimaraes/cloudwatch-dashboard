@@ -90,9 +90,9 @@ Todas as rotas autenticadas exigem `Authorization: Bearer <accessToken>` e retor
 | `GET /api/aws/instances` | Lista instancias EC2 reais + media recente de `CPUUtilization` |
 | `GET /api/aws/metrics/:instanceId` | Retorna serie temporal (`1h`, `24h`, `7d`) do AWS CloudWatch |
 | `POST /api/gcp/pairing` / `GET /p/gcp/:code` | Gera comando 1-clique `curl ... \| bash` e entrega script `gcloud` para Google Cloud Shell |
-| `POST /api/gcp/pair/:code` / `GET /api/gcp/pairing/:id/status` | Valida Service Account OAuth2 via Compute Engine API e confirma sessao de pareamento |
+| `POST /api/gcp/pair/:code` / `GET /api/gcp/pairing/:id/status` | Valida Service Account via Google OAuth2 (com retry IAM), tolera projetos sem billing (403) e confirma sessao de pareamento |
 | `POST /api/gcp/connect` | Valida `projectId`, `zone` e `serviceAccountJson` OAuth2 reais do GCP e cifra em AES-256-GCM |
-| `GET /api/gcp/instances` | Lista instancias reais do Google Compute Engine + Cloud Monitoring |
+| `GET /api/gcp/instances` | Lista instancias em todas as zonas via Compute Engine `aggregated/instances` + Cloud Monitoring |
 | `GET /api/gcp/metrics/:instanceId` | Retorna serie temporal (`1h`, `24h`, `7d`) do Cloud Monitoring |
 | `POST /api/instances/:provider/:instanceId/action` | Executa `START`, `STOP` ou `REBOOT` na nuvem correspondente e grava em `audit_logs` |
 | `GET /api/alerts` | Lista alertas recentes (`alert_events`) e contagem de pendentes (`unreadCount`) |
