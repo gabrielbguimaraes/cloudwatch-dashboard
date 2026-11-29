@@ -33,6 +33,7 @@ import {
   RefreshCwIcon,
 } from '../components/common/AppIcons';
 import { MultiCloudConnectModal } from '../components/MultiCloudConnectModal';
+import { AdvancedSecurityCard } from '../components/AdvancedSecurityCard';
 import { Toast } from '../components/common/Toast';
 import { CLOUD_PALETTES, NEUTRAL_THEME } from '../theme/tokens';
 import {
@@ -664,6 +665,9 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
             </Text>
           </TouchableOpacity>
         </View>
+
+        {/* 2.8. Seguranca Avancada: Login Passwordless (Biometria) + 2FA (TOTP RFC 6238) */}
+        <AdvancedSecurityCard onShowToast={(msg) => setToastMessage(msg)} />
 
         {/* 3. Segurança da Sessão e Armazenamento */}
         <View style={styles.card}>

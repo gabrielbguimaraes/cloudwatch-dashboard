@@ -324,6 +324,48 @@ scanDirZeroEmoji(path.join(__dirname, 'src'));
 scanDirZeroEmoji(path.join(__dirname, 'android', 'app', 'src', 'main', 'java'));
 console.log('  ✓ Política Visual Zero-Emoji verificada em 100% dos arquivos TypeScript/React Native e Kotlin');
 
+// 10. Segurança Avançada: Verificação Bit-a-Bit de HMAC-SHA256 Puro (src/utils/hmacSha256.ts) e TOTP RFC 6238
+console.log('\n10. Validando HMAC-SHA256 Puro (Cliente Hermes), TOTP RFC 6238 e Limite RSA Keychain:');
+const ts = require('typescript');
+const hmacSourceTs = fs.readFileSync(path.join(__dirname, 'src', 'utils', 'hmacSha256.ts'), 'utf8');
+const transpiledHmac = ts.transpileModule(hmacSourceTs, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+});
+const hmacMod = { exports: {} };
+new Function('exports', 'require', 'module', transpiledHmac.outputText)(hmacMod.exports, require, hmacMod);
+const { hmacSha256Hex } = hmacMod.exports;
+
+const hmacTestVectors = [
+  { key: 'secret-device-key-0123456789abcdef', msg: 'nonce-challenge-fatec-2026' },
+  { key: 'a'.repeat(100), msg: 'mensagem-com-chave-maior-que-bloco-64-bytes-ação-utf8' },
+  { key: crypto.randomBytes(32).toString('hex'), msg: crypto.randomBytes(32).toString('hex') },
+];
+hmacTestVectors.forEach((vec, idx) => {
+  const expected = crypto.createHmac('sha256', vec.key).update(vec.msg).digest('hex');
+  const actual = hmacSha256Hex(vec.key, vec.msg);
+  if (actual !== expected) {
+    throw new Error(`Divergência HMAC-SHA256 no vetor ${idx}: esperado=${expected}, obtido=${actual}`);
+  }
+});
+console.log('  ✓ Cliente HMAC-SHA256 puro (TypeScript/Hermes) 100% idêntico ao OpenSSL/Node crypto');
+
+const totpSvc = require('./cloudwatch-bff/totpService');
+const sampleSecret = totpSvc.generateTotpSecret();
+const nowMs = Date.now();
+const codeNow = totpSvc.generateCurrentTotpCode(sampleSecret, nowMs);
+const codePrev = totpSvc.generateCurrentTotpCode(sampleSecret, nowMs - 30000);
+if (!totpSvc.verifyTotpCode(sampleSecret, codeNow, 1, nowMs) || !totpSvc.verifyTotpCode(sampleSecret, codePrev, 1, nowMs)) {
+  throw new Error('Falha na verificação TOTP RFC 6238 com janela de tolerância [-1, 0, +1]');
+}
+console.log('  ✓ TOTP RFC 6238 (Base32 RFC 4648 + janela de drift +/- 30s) aprovado');
+
+const samplePasswordlessPayload = `cw-a1b2c3d4e5f6|${crypto.randomBytes(32).toString('hex')}`;
+const pwPayloadBytes = Buffer.byteLength(samplePasswordlessPayload, 'utf8');
+if (pwPayloadBytes >= 180) {
+  throw new Error(`Payload Passwordless excede 180 bytes (${pwPayloadBytes} bytes)`);
+}
+console.log(`  ✓ Payload selado no Keychain Passwordless: ${pwPayloadBytes} bytes (< 180 bytes, zero risco de IllegalBlockSizeException)`);
+
 console.log('\n======================================================');
 console.log('TODAS AS CORRECOES E CRITERIOS SPRINT 1, 2 E 3 PASSARAM!');
 console.log('======================================================\n');

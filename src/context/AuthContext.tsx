@@ -1,7 +1,7 @@
 // src/context/AuthContext.tsx
 
 import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
-import { LayoutAnimation } from 'react-native';
+import { LayoutAnimation, Platform } from 'react-native';
 import * as Keychain from 'react-native-keychain';
 import EncryptedStorage from 'react-native-encrypted-storage';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -11,7 +11,11 @@ import type {
   CloudCredentialConfig,
 } from '../types/auth';
 import type { UserSession, CloudProvider } from '../types';
-import { apiService } from '../services/api';
+import {
+  apiService,
+  SecurityStatusPayload,
+  TwoFactorSetupPayload,
+} from '../services/api';
 import apiClient, {
   saveAuthTokens,
   getAuthTokens,
@@ -20,6 +24,7 @@ import apiClient, {
   purgeKeychainForActiveSessionOnly,
   setUnauthorizedHandler,
 } from '../services/apiClient';
+import { hmacSha256Hex } from '../utils/hmacSha256';
 import { BIOMETRIC_REAUTH_WINDOW_MS } from '../config/env';
 
 export interface OciAccountSummary {
@@ -68,8 +73,42 @@ interface AuthContextData {
   loginMaster: (
     username: string,
     password: string
-  ) => Promise<{ success: boolean; error?: string }>;
-  loginWithBiometrics: () => Promise<{ success: boolean; error?: string }>;
+  ) => Promise<{
+    success: boolean;
+    requires2FA?: boolean;
+    tempToken?: string;
+    authMethod?: string;
+    error?: string;
+  }>;
+  loginWithBiometrics: () => Promise<{
+    success: boolean;
+    requires2FA?: boolean;
+    tempToken?: string;
+    authMethod?: string;
+    error?: string;
+  }>;
+  hasPasswordlessDevice: boolean;
+  passwordlessDeviceId: string | null;
+  passwordlessIdentifier: string | null;
+  getSecurityStatus: () => Promise<{ success: boolean; data?: SecurityStatusPayload; error?: string }>;
+  enrollPasswordlessBiometrics: () => Promise<{ success: boolean; deviceId?: string; error?: string }>;
+  revokePasswordlessBiometrics: (deviceId?: string) => Promise<{ success: boolean; error?: string }>;
+  loginPasswordless: (identifier?: string) => Promise<{
+    success: boolean;
+    requires2FA?: boolean;
+    tempToken?: string;
+    authMethod?: string;
+    error?: string;
+  }>;
+  setupTwoFactor: () => Promise<{ success: boolean; data?: TwoFactorSetupPayload; error?: string }>;
+  verifyTwoFactorSetup: (
+    code: string
+  ) => Promise<{ success: boolean; backupCodes?: string[]; error?: string }>;
+  disableTwoFactor: (code: string) => Promise<{ success: boolean; error?: string }>;
+  validateTwoFactorLogin: (
+    tempToken: string,
+    code: string
+  ) => Promise<{ success: boolean; usedBackupCode?: boolean; error?: string }>;
   logoutMaster: () => Promise<void>;
   logout: () => void;
   revokeBiometricsOnDevice: () => Promise<boolean>;
@@ -90,6 +129,8 @@ const STORAGE_KEY_MASTER_USER = '@master_user_profile';
 const LEGACY_STORAGE_KEY_MASTER_PASS = '@master_user_secret';
 const BIOMETRIC_GATE_SERVICE = 'cloudwatch_biometric_gate_v2';
 const BIOMETRIC_GATE_USER = 'cloudwatch_bio_marker';
+const PASSWORDLESS_KEYCHAIN_SERVICE = 'cloudwatch_passwordless_hmac_v1';
+const PASSWORDLESS_META_STORAGE_KEY = '@cloudwatch:passwordless_meta_v1';
 
 const getCloudAccountsStorageKey = (userId: string) => `@cloud_accounts_config:${userId}`;
 
@@ -139,6 +180,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [biometricAvailableOnDevice, setBiometricAvailableOnDevice] = useState<boolean>(false);
+  const [passwordlessDeviceId, setPasswordlessDeviceId] = useState<string | null>(null);
+  const [passwordlessIdentifier, setPasswordlessIdentifier] = useState<string | null>(null);
+
+  const hasPasswordlessDevice = Boolean(passwordlessDeviceId && passwordlessIdentifier);
 
   const connectedProviders = (['OCI', 'AWS', 'GCP'] as SupportedCloud[]).filter(
     (p) => cloudAccounts[p]?.isConfigured
@@ -367,6 +412,15 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             role: parsed.role || 'USER',
           });
         }
+
+        const storedPwMeta = await AsyncStorage.getItem(PASSWORDLESS_META_STORAGE_KEY);
+        if (storedPwMeta) {
+          const pwParsed = JSON.parse(storedPwMeta);
+          if (pwParsed?.deviceId && pwParsed?.identifier) {
+            setPasswordlessDeviceId(String(pwParsed.deviceId));
+            setPasswordlessIdentifier(String(pwParsed.identifier));
+          }
+        }
       } catch (err) {
         console.warn('[AuthContext] Falha no bootstrap:', err);
       } finally {
@@ -419,7 +473,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       password
     );
 
-    if (!remoteRes.success || !remoteRes.data) {
+    if (!remoteRes.success || !remoteRes.data?.user || !remoteRes.data?.accessToken || !remoteRes.data?.refreshToken) {
       return {
         success: false,
         error: remoteRes.error || 'Não foi possível concluir o cadastro no servidor.',
@@ -453,20 +507,59 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     return { success: true };
   };
 
+  const finalizeAuthenticatedSession = async (
+    incomingUser: MasterProfile,
+    accessToken: string,
+    refreshToken: string
+  ) => {
+    const previousUserId = masterUser?.id;
+    if (previousUserId && previousUserId !== incomingUser.id) {
+      await clearUserScopedLocalData(previousUserId);
+    } else {
+      setCloudAccounts(createEmptyAccountsState());
+      setOciAccountsList([]);
+      setActiveOciAccountId(null);
+      setUnlockedClouds({ OCI: 0, AWS: 0, GCP: 0 });
+    }
+
+    const profile: MasterProfile = {
+      id: incomingUser.id,
+      username: incomingUser.username,
+      email: incomingUser.email,
+      role: incomingUser.role || 'USER',
+      createdAt: incomingUser.createdAt || new Date().toISOString(),
+    };
+
+    await saveAuthTokens(accessToken, refreshToken);
+    setAccessTokenState(accessToken);
+    await EncryptedStorage.setItem(STORAGE_KEY_MASTER_USER, JSON.stringify(profile));
+    await enrollBiometricMarker(profile.id);
+
+    setMasterUser(profile);
+    setJustRegistered(false);
+    await loadAccountsForUser(profile.id);
+    setIsAuthenticated(true);
+  };
+
   /**
-   * Login com Usuario/E-mail e Senha (depende estritamente da validacao do BFF; sem login offline falso)
+   * Login com Usuario/E-mail e Senha (com suporte a desafio 2FA TOTP)
    */
   const loginMaster = async (
     username: string,
     password: string
-  ): Promise<{ success: boolean; error?: string }> => {
+  ): Promise<{
+    success: boolean;
+    requires2FA?: boolean;
+    tempToken?: string;
+    authMethod?: string;
+    error?: string;
+  }> => {
     if (!username.trim() || !password) {
       return { success: false, error: 'Informe seu usuário (ou e-mail) e senha.' };
     }
 
     setIsLoading(true);
     try {
-      const previousUserId = masterUser?.id;
       const remoteRes = await apiService.loginMaster(username.trim(), password);
 
       if (!remoteRes.success || !remoteRes.data) {
@@ -477,33 +570,29 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         };
       }
 
-      const incomingUser = remoteRes.data.user;
-      if (previousUserId && previousUserId !== incomingUser.id) {
-        await clearUserScopedLocalData(previousUserId);
-      } else {
-        setCloudAccounts(createEmptyAccountsState());
-        setOciAccountsList([]);
-        setActiveOciAccountId(null);
-        setUnlockedClouds({ OCI: 0, AWS: 0, GCP: 0 });
+      if (remoteRes.data.requires2FA && remoteRes.data.tempToken) {
+        setIsLoading(false);
+        return {
+          success: true,
+          requires2FA: true,
+          tempToken: remoteRes.data.tempToken,
+          authMethod: remoteRes.data.authMethod || 'PASSWORD',
+        };
       }
 
-      const profile: MasterProfile = {
-        id: incomingUser.id,
-        username: incomingUser.username,
-        email: incomingUser.email,
-        role: incomingUser.role || 'USER',
-        createdAt: incomingUser.createdAt || new Date().toISOString(),
-      };
+      if (!remoteRes.data.user || !remoteRes.data.accessToken || !remoteRes.data.refreshToken) {
+        setIsLoading(false);
+        return {
+          success: false,
+          error: 'Resposta de autenticacao incompleta do servidor.',
+        };
+      }
 
-      await saveAuthTokens(remoteRes.data.accessToken, remoteRes.data.refreshToken);
-      setAccessTokenState(remoteRes.data.accessToken);
-      await EncryptedStorage.setItem(STORAGE_KEY_MASTER_USER, JSON.stringify(profile));
-      await enrollBiometricMarker(profile.id);
-
-      setMasterUser(profile);
-      setJustRegistered(false);
-      await loadAccountsForUser(profile.id);
-      setIsAuthenticated(true);
+      await finalizeAuthenticatedSession(
+        remoteRes.data.user,
+        remoteRes.data.accessToken,
+        remoteRes.data.refreshToken
+      );
       setIsLoading(false);
       return { success: true };
     } catch (err: any) {
@@ -515,10 +604,325 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   };
 
+  const getSecurityStatus = async () => {
+    const res = await apiService.getSecurityStatus();
+    return {
+      success: res.success,
+      data: res.data,
+      error: res.error,
+    };
+  };
+
   /**
-   * Desbloqueio por Biometria: exige sensor biometrico + refresh token valido no Keychain
+   * Registra este aparelho para Login Passwordless (Biometria + Challenge-Response HMAC-SHA256).
+   * Payload selado no Android Keystore: "<deviceId>|<deviceSecret>" (~80 bytes, muito abaixo de 180 bytes).
    */
-  const loginWithBiometrics = async (): Promise<{ success: boolean; error?: string }> => {
+  const enrollPasswordlessBiometrics = async (): Promise<{
+    success: boolean;
+    deviceId?: string;
+    error?: string;
+  }> => {
+    if (!masterUser?.username) {
+      return { success: false, error: 'Sessao de usuario nao encontrada.' };
+    }
+
+    const generatedDeviceId =
+      passwordlessDeviceId ||
+      `cw-${Date.now().toString(36).slice(-6)}${Math.random().toString(16).slice(2, 8)}`;
+    const deviceName = Platform.OS === 'android' ? 'Android Biometric Device' : 'Mobile Device';
+
+    try {
+      const enrollRes = await apiService.enrollPasswordlessDevice({
+        deviceId: generatedDeviceId,
+        deviceName,
+      });
+
+      if (!enrollRes.success || !enrollRes.data?.deviceSecret) {
+        return {
+          success: false,
+          error: enrollRes.error || 'Nao foi possivel registrar o dispositivo no BFF.',
+        };
+      }
+
+      const compactPayload = `${enrollRes.data.deviceId}|${enrollRes.data.deviceSecret}`;
+      const identifier = masterUser.username;
+
+      // Sela no Android Keystore protegido por biometria (payload ~80 bytes < 180 bytes)
+      let sealed = false;
+      try {
+        await Keychain.setGenericPassword(identifier, compactPayload, {
+          service: PASSWORDLESS_KEYCHAIN_SERVICE,
+          accessControl: Keychain.ACCESS_CONTROL.BIOMETRY_ANY,
+          accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+        });
+        sealed = true;
+      } catch {
+        try {
+          await Keychain.setGenericPassword(identifier, compactPayload, {
+            service: PASSWORDLESS_KEYCHAIN_SERVICE,
+            accessControl: Keychain.ACCESS_CONTROL.BIOMETRY_ANY_OR_DEVICE_PASSCODE,
+            accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+          });
+          sealed = true;
+        } catch {
+          sealed = false;
+        }
+      }
+
+      if (!sealed) {
+        await apiService.revokePasswordlessDevice(enrollRes.data.deviceId).catch(() => {});
+        return {
+          success: false,
+          error:
+            'Biometria indisponivel ou nao cadastrada neste aparelho. Cadastre uma digital nas configuracoes do Android.',
+        };
+      }
+
+      await AsyncStorage.setItem(
+        PASSWORDLESS_META_STORAGE_KEY,
+        JSON.stringify({
+          deviceId: enrollRes.data.deviceId,
+          identifier,
+        })
+      );
+      setPasswordlessDeviceId(enrollRes.data.deviceId);
+      setPasswordlessIdentifier(identifier);
+
+      return {
+        success: true,
+        deviceId: enrollRes.data.deviceId,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Erro ao configurar login sem senha.',
+      };
+    }
+  };
+
+  const revokePasswordlessBiometrics = async (
+    targetDeviceId?: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const devId = targetDeviceId || passwordlessDeviceId;
+    if (devId) {
+      const res = await apiService.revokePasswordlessDevice(devId);
+      if (!res.success) {
+        return { success: false, error: res.error };
+      }
+    }
+
+    if (!targetDeviceId || targetDeviceId === passwordlessDeviceId) {
+      await Keychain.resetGenericPassword({ service: PASSWORDLESS_KEYCHAIN_SERVICE }).catch(() => {});
+      await AsyncStorage.removeItem(PASSWORDLESS_META_STORAGE_KEY).catch(() => {});
+      setPasswordlessDeviceId(null);
+      setPasswordlessIdentifier(null);
+    }
+
+    return { success: true };
+  };
+
+  /**
+   * Login Passwordless (Biometria + Challenge-Response HMAC-SHA256):
+   * 1. Solicita nonce unico (2 min) ao BFF
+   * 2. Desbloqueia deviceSecret no Android Keystore via prompt biometrico nativo
+   * 3. Assina nonce com hmacSha256Hex(deviceSecret, nonce) em TypeScript puro
+   * 4. Valida no BFF; se 2FA estiver ativo, retorna { requires2FA: true, tempToken }
+   */
+  const loginPasswordless = async (
+    overrideIdentifier?: string
+  ): Promise<{
+    success: boolean;
+    requires2FA?: boolean;
+    tempToken?: string;
+    authMethod?: string;
+    error?: string;
+  }> => {
+    setIsLoading(true);
+    try {
+      let devId = passwordlessDeviceId;
+      let ident = (overrideIdentifier || passwordlessIdentifier || '').trim();
+
+      if (!devId || !ident) {
+        const storedRaw = await AsyncStorage.getItem(PASSWORDLESS_META_STORAGE_KEY);
+        if (storedRaw) {
+          const parsed = JSON.parse(storedRaw);
+          devId = devId || parsed?.deviceId || null;
+          ident = ident || parsed?.identifier || '';
+        }
+      }
+
+      if (!devId || !ident) {
+        setIsLoading(false);
+        return {
+          success: false,
+          error:
+            'Login sem senha nao ativado neste aparelho. Entre com sua senha e ative em Conta > Seguranca Avancada.',
+        };
+      }
+
+      const chlRes = await apiService.requestPasswordlessChallenge(ident, devId);
+      if (!chlRes.success || !chlRes.data) {
+        setIsLoading(false);
+        return {
+          success: false,
+          error: chlRes.error || 'Nao foi possivel iniciar o desafio biometrico.',
+        };
+      }
+
+      const bioCreds = await Keychain.getGenericPassword({
+        service: PASSWORDLESS_KEYCHAIN_SERVICE,
+        authenticationPrompt: {
+          title: 'Login sem Senha',
+          subtitle: 'CloudWatch Mobile',
+          description: 'Confirme sua biometria para assinar o desafio criptografico',
+          cancel: 'Cancelar',
+        },
+      }).catch(() => false as const);
+
+      if (!bioCreds || !bioCreds.password) {
+        setIsLoading(false);
+        return {
+          success: false,
+          error: 'Biometria cancelada ou recusada pelo sistema.',
+        };
+      }
+
+      const parts = bioCreds.password.split('|');
+      const sealedDeviceId = parts[0] || devId;
+      const sealedSecret = parts[1] || '';
+
+      if (!sealedSecret || sealedSecret.length < 32) {
+        setIsLoading(false);
+        return {
+          success: false,
+          error: 'Chave biometrica local corrompida. Reative o login sem senha nas configuracoes.',
+        };
+      }
+
+      const signature = hmacSha256Hex(sealedSecret, chlRes.data.nonce);
+      const verifyRes = await apiService.verifyPasswordlessChallenge(
+        chlRes.data.challengeId,
+        sealedDeviceId,
+        signature
+      );
+
+      if (!verifyRes.success || !verifyRes.data) {
+        setIsLoading(false);
+        return {
+          success: false,
+          error: verifyRes.error || 'Falha ao validar assinatura biometrica no servidor.',
+        };
+      }
+
+      if (verifyRes.data.requires2FA && verifyRes.data.tempToken) {
+        setIsLoading(false);
+        return {
+          success: true,
+          requires2FA: true,
+          tempToken: verifyRes.data.tempToken,
+          authMethod: verifyRes.data.authMethod || 'PASSWORDLESS_BIOMETRIC',
+        };
+      }
+
+      if (!verifyRes.data.user || !verifyRes.data.accessToken || !verifyRes.data.refreshToken) {
+        setIsLoading(false);
+        return {
+          success: false,
+          error: 'Resposta de autenticacao passwordless incompleta.',
+        };
+      }
+
+      await finalizeAuthenticatedSession(
+        verifyRes.data.user,
+        verifyRes.data.accessToken,
+        verifyRes.data.refreshToken
+      );
+      setIsLoading(false);
+      return { success: true, authMethod: 'PASSWORDLESS_BIOMETRIC' };
+    } catch (err: any) {
+      setIsLoading(false);
+      return {
+        success: false,
+        error: err?.message || 'Erro ao executar autenticacao biometrica sem senha.',
+      };
+    }
+  };
+
+  const setupTwoFactor = async () => {
+    const res = await apiService.setupTwoFactor();
+    return {
+      success: res.success,
+      data: res.data,
+      error: res.error,
+    };
+  };
+
+  const verifyTwoFactorSetup = async (code: string) => {
+    const res = await apiService.verifyTwoFactorSetup(code.trim());
+    return {
+      success: res.success,
+      backupCodes: res.data?.backupCodes,
+      error: res.error,
+    };
+  };
+
+  const disableTwoFactor = async (code: string) => {
+    const res = await apiService.disableTwoFactor(code.trim());
+    return {
+      success: res.success,
+      error: res.error,
+    };
+  };
+
+  const validateTwoFactorLogin = async (
+    tempToken: string,
+    code: string
+  ): Promise<{ success: boolean; usedBackupCode?: boolean; error?: string }> => {
+    setIsLoading(true);
+    try {
+      const res = await apiService.validateTwoFactorLogin(tempToken, code.trim());
+      if (!res.success || !res.data?.user || !res.data?.accessToken || !res.data?.refreshToken) {
+        setIsLoading(false);
+        return {
+          success: false,
+          error: res.error || 'Codigo 2FA invalido ou expirado.',
+        };
+      }
+
+      await finalizeAuthenticatedSession(
+        res.data.user,
+        res.data.accessToken,
+        res.data.refreshToken
+      );
+      setIsLoading(false);
+      return {
+        success: true,
+        usedBackupCode: Boolean(res.data.usedBackupCode),
+      };
+    } catch (err: any) {
+      setIsLoading(false);
+      return {
+        success: false,
+        error: err?.message || 'Erro ao validar codigo de 2 fatores.',
+      };
+    }
+  };
+
+  /**
+   * Desbloqueio por Biometria: prioriza Login Passwordless (Challenge-Response HMAC-SHA256)
+   * quando o dispositivo esta registrado; caso contrario, retoma sessao via refresh token no Keychain.
+   */
+  const loginWithBiometrics = async (): Promise<{
+    success: boolean;
+    requires2FA?: boolean;
+    tempToken?: string;
+    authMethod?: string;
+    error?: string;
+  }> => {
+    if (hasPasswordlessDevice) {
+      return await loginPasswordless();
+    }
+
     setIsLoading(true);
     try {
       const tokens = await getAuthTokens();
@@ -553,7 +957,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       const cachedProfile: MasterProfile = JSON.parse(storedUserJson);
       const refreshRes = await apiService.refreshSession(tokens.refreshToken);
 
-      if (refreshRes.success && refreshRes.data) {
+      if (refreshRes.success && refreshRes.data?.accessToken && refreshRes.data?.refreshToken) {
         await saveAuthTokens(refreshRes.data.accessToken, refreshRes.data.refreshToken);
         setAccessTokenState(refreshRes.data.accessToken);
 
@@ -972,6 +1376,13 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
 
       await Keychain.resetGenericPassword({ service: BIOMETRIC_GATE_SERVICE }).catch(() => {});
+      await Keychain.resetGenericPassword({ service: PASSWORDLESS_KEYCHAIN_SERVICE }).catch(() => {});
+      await AsyncStorage.removeItem(PASSWORDLESS_META_STORAGE_KEY).catch(() => {});
+      if (passwordlessDeviceId) {
+        await apiService.revokePasswordlessDevice(passwordlessDeviceId).catch(() => {});
+      }
+      setPasswordlessDeviceId(null);
+      setPasswordlessIdentifier(null);
       await purgeKeychainForActiveSessionOnly(accessTokenState);
       await EncryptedStorage.removeItem(STORAGE_KEY_MASTER_USER).catch(() => {});
 
@@ -1082,6 +1493,17 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         switchActiveProvider,
         loginMaster,
         loginWithBiometrics,
+        hasPasswordlessDevice,
+        passwordlessDeviceId,
+        passwordlessIdentifier,
+        getSecurityStatus,
+        enrollPasswordlessBiometrics,
+        revokePasswordlessBiometrics,
+        loginPasswordless,
+        setupTwoFactor,
+        verifyTwoFactorSetup,
+        disableTwoFactor,
+        validateTwoFactorLogin,
         logoutMaster,
         logout,
         revokeBiometricsOnDevice,

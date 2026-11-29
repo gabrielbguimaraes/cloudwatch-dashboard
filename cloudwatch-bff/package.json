@@ -25,6 +25,7 @@
     "oci-monitoring": "^2.144.0",
     "oci-resourcesearch": "^2.144.0",
     "pg": "^8.12.0",
+    "qrcode": "^1.5.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {

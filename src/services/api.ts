@@ -1,6 +1,5 @@
 /**
- * CloudWatch Mobile - Servico de Autenticacao e Conta com o BFF
- * Fase 1: Usa apiClient com JWT Bearer, sem passar userId em query/body.
+ * CloudWatch Mobile - Servico de Autenticacao, Passwordless e 2FA (TOTP) com o BFF
  */
 
 import { API_BASE_URL } from '../config/env';
@@ -10,10 +9,35 @@ import type { MasterProfile } from '../types/auth';
 export const API_URL = API_BASE_URL;
 
 export interface AuthSuccessPayload {
-  accessToken: string;
-  refreshToken: string;
-  expiresIn: number;
-  user: MasterProfile;
+  accessToken?: string;
+  refreshToken?: string;
+  expiresIn?: number;
+  user?: MasterProfile;
+  requires2FA?: boolean;
+  tempToken?: string;
+  authMethod?: string;
+  usedBackupCode?: boolean;
+}
+
+export interface EnrolledBiometricDevice {
+  id: string;
+  deviceId: string;
+  deviceName: string;
+  createdAt: string;
+  lastUsedAt?: string | null;
+}
+
+export interface SecurityStatusPayload {
+  passwordlessEnabled: boolean;
+  totpEnabled: boolean;
+  backupCodesRemaining: number;
+  enrolledDevices: EnrolledBiometricDevice[];
+}
+
+export interface TwoFactorSetupPayload {
+  secret: string;
+  otpauthUrl: string;
+  qrCodeDataUrl?: string | null;
 }
 
 export interface ApiResponse<T = any> {
@@ -26,9 +50,6 @@ export interface ApiResponse<T = any> {
 }
 
 export const apiService = {
-  /**
-   * Cadastro de usuario no PostgreSQL via BFF (retorna 409 se ja existir)
-   */
   async registerMaster(
     username: string,
     email: string,
@@ -46,7 +67,7 @@ export const apiService = {
         status: res.status,
         code: res.code,
         isNetworkError: res.isNetworkError,
-        error: res.error || 'Não foi possível criar a conta no servidor.',
+        error: res.error || 'Nao foi possivel criar a conta no servidor.',
       };
     }
 
@@ -57,9 +78,6 @@ export const apiService = {
     };
   },
 
-  /**
-   * Login com usuario/e-mail e senha junto ao BFF (emite access 15m + refresh 7d)
-   */
   async loginMaster(
     username: string,
     password: string
@@ -70,13 +88,21 @@ export const apiService = {
       { skipAuth: true }
     );
 
+    if (res.ok && res.data?.requires2FA && res.data?.tempToken) {
+      return {
+        success: true,
+        status: res.status,
+        data: res.data,
+      };
+    }
+
     if (!res.ok || !res.data?.accessToken || !res.data?.refreshToken || !res.data?.user) {
       return {
         success: false,
         status: res.status,
         code: res.code,
         isNetworkError: res.isNetworkError,
-        error: res.error || 'Credenciais inválidas ou servidor indisponível.',
+        error: res.error || 'Credenciais invalidas ou servidor indisponivel.',
       };
     }
 
@@ -87,9 +113,6 @@ export const apiService = {
     };
   },
 
-  /**
-   * Renova explicitamente a sessao com o refresh token atual (ex: desbloqueio por biometria)
-   */
   async refreshSession(refreshToken: string): Promise<ApiResponse<AuthSuccessPayload>> {
     const res = await apiClient.post<AuthSuccessPayload>(
       '/auth/refresh',
@@ -103,7 +126,7 @@ export const apiService = {
         status: res.status,
         code: res.code,
         isNetworkError: res.isNetworkError,
-        error: res.error || 'Sessão expirada. Faça login com sua senha.',
+        error: res.error || 'Sessao expirada. Faca login com sua senha.',
       };
     }
 
@@ -114,11 +137,231 @@ export const apiService = {
     };
   },
 
-  /**
-   * Revoga o refresh token no servidor durante o logout
-   */
   async logoutSession(refreshToken?: string): Promise<void> {
     await apiClient.post('/auth/logout', refreshToken ? { refreshToken } : {}).catch(() => {});
+  },
+
+  async getSecurityStatus(): Promise<ApiResponse<SecurityStatusPayload>> {
+    const res = await apiClient.get<SecurityStatusPayload & { success: boolean }>(
+      '/auth/security-status'
+    );
+    if (!res.ok || !res.data?.success) {
+      return {
+        success: false,
+        status: res.status,
+        error: res.error || 'Nao foi possivel carregar status de seguranca.',
+      };
+    }
+    return {
+      success: true,
+      status: res.status,
+      data: {
+        passwordlessEnabled: Boolean(res.data.passwordlessEnabled),
+        totpEnabled: Boolean(res.data.totpEnabled),
+        backupCodesRemaining: Number(res.data.backupCodesRemaining || 0),
+        enrolledDevices: Array.isArray(res.data.enrolledDevices) ? res.data.enrolledDevices : [],
+      },
+    };
+  },
+
+  async enrollPasswordlessDevice(params: {
+    deviceId: string;
+    deviceName: string;
+    deviceSecret?: string;
+  }): Promise<
+    ApiResponse<{
+      deviceId: string;
+      deviceName: string;
+      deviceSecret: string;
+      enrolledAt: string;
+    }>
+  > {
+    const res = await apiClient.post<{
+      success: boolean;
+      deviceId: string;
+      deviceName: string;
+      deviceSecret: string;
+      enrolledAt: string;
+    }>('/auth/passwordless/enroll', params);
+
+    if (!res.ok || !res.data?.success || !res.data?.deviceSecret) {
+      return {
+        success: false,
+        status: res.status,
+        error: res.error || 'Falha ao ativar login sem senha no servidor.',
+      };
+    }
+    return {
+      success: true,
+      status: res.status,
+      data: res.data,
+    };
+  },
+
+  async revokePasswordlessDevice(deviceId: string): Promise<ApiResponse<{ passwordlessEnabled: boolean }>> {
+    const res = await apiClient.delete<{ success: boolean; passwordlessEnabled: boolean }>(
+      `/auth/passwordless/enroll/${encodeURIComponent(deviceId)}`
+    );
+    if (!res.ok || !res.data?.success) {
+      return {
+        success: false,
+        status: res.status,
+        error: res.error || 'Falha ao revogar dispositivo biometrico.',
+      };
+    }
+    return {
+      success: true,
+      status: res.status,
+      data: res.data,
+    };
+  },
+
+  async requestPasswordlessChallenge(
+    identifier: string,
+    deviceId: string
+  ): Promise<ApiResponse<{ challengeId: string; nonce: string; expiresInSeconds: number }>> {
+    const res = await apiClient.post<{
+      success: boolean;
+      challengeId: string;
+      nonce: string;
+      expiresInSeconds: number;
+    }>(
+      '/auth/passwordless/challenge',
+      { identifier, deviceId },
+      { skipAuth: true }
+    );
+
+    if (!res.ok || !res.data?.success || !res.data?.challengeId || !res.data?.nonce) {
+      return {
+        success: false,
+        status: res.status,
+        code: res.code,
+        error: res.error || 'Dispositivo nao habilitado para login sem senha.',
+      };
+    }
+    return {
+      success: true,
+      status: res.status,
+      data: res.data,
+    };
+  },
+
+  async verifyPasswordlessChallenge(
+    challengeId: string,
+    deviceId: string,
+    signature: string
+  ): Promise<ApiResponse<AuthSuccessPayload>> {
+    const res = await apiClient.post<AuthSuccessPayload & { success: boolean }>(
+      '/auth/passwordless/verify',
+      { challengeId, deviceId, signature },
+      { skipAuth: true }
+    );
+
+    if (res.ok && res.data?.requires2FA && res.data?.tempToken) {
+      return {
+        success: true,
+        status: res.status,
+        data: res.data,
+      };
+    }
+
+    if (!res.ok || !res.data?.accessToken || !res.data?.refreshToken || !res.data?.user) {
+      return {
+        success: false,
+        status: res.status,
+        code: res.code,
+        error: res.error || 'Falha na verificacao criptografica biometrica.',
+      };
+    }
+    return {
+      success: true,
+      status: res.status,
+      data: res.data,
+    };
+  },
+
+  async setupTwoFactor(): Promise<ApiResponse<TwoFactorSetupPayload>> {
+    const res = await apiClient.post<TwoFactorSetupPayload & { success: boolean }>(
+      '/auth/2fa/setup',
+      {}
+    );
+    if (!res.ok || !res.data?.success || !res.data?.secret) {
+      return {
+        success: false,
+        status: res.status,
+        error: res.error || 'Nao foi possivel iniciar a configuracao 2FA.',
+      };
+    }
+    return {
+      success: true,
+      status: res.status,
+      data: res.data,
+    };
+  },
+
+  async verifyTwoFactorSetup(code: string): Promise<ApiResponse<{ enabled: boolean; backupCodes: string[] }>> {
+    const res = await apiClient.post<{
+      success: boolean;
+      enabled: boolean;
+      backupCodes: string[];
+    }>('/auth/2fa/verify-setup', { code });
+
+    if (!res.ok || !res.data?.success) {
+      return {
+        success: false,
+        status: res.status,
+        error: res.error || 'Codigo TOTP invalido.',
+      };
+    }
+    return {
+      success: true,
+      status: res.status,
+      data: res.data,
+    };
+  },
+
+  async disableTwoFactor(code: string): Promise<ApiResponse<{ enabled: boolean }>> {
+    const res = await apiClient.post<{ success: boolean; enabled: boolean }>(
+      '/auth/2fa/disable',
+      { code }
+    );
+    if (!res.ok || !res.data?.success) {
+      return {
+        success: false,
+        status: res.status,
+        error: res.error || 'Codigo invalido para desativar 2FA.',
+      };
+    }
+    return {
+      success: true,
+      status: res.status,
+      data: res.data,
+    };
+  },
+
+  async validateTwoFactorLogin(
+    tempToken: string,
+    code: string
+  ): Promise<ApiResponse<AuthSuccessPayload>> {
+    const res = await apiClient.post<AuthSuccessPayload & { success: boolean }>(
+      '/auth/2fa/validate-login',
+      { tempToken, code },
+      { skipAuth: true }
+    );
+
+    if (!res.ok || !res.data?.accessToken || !res.data?.refreshToken || !res.data?.user) {
+      return {
+        success: false,
+        status: res.status,
+        code: res.code,
+        error: res.error || 'Codigo 2FA invalido ou expirado.',
+      };
+    }
+    return {
+      success: true,
+      status: res.status,
+      data: res.data,
+    };
   },
 };
 

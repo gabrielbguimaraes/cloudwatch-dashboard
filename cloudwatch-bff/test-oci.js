@@ -41,6 +41,8 @@ function createInMemoryPgPool() {
     alert_rules: [],
     alert_events: [],
     device_tokens: [],
+    biometric_devices: [],
+    auth_challenges: [],
   };
   let autoIdSeq = 1;
 
@@ -108,6 +110,10 @@ function createInMemoryPgPool() {
         email,
         password_hash,
         role: 'USER',
+        totp_secret_encrypted: null,
+        totp_enabled: false,
+        totp_backup_codes_hash: null,
+        passwordless_enabled: false,
         created_at: new Date(),
         last_login: new Date(),
       };
@@ -117,6 +123,134 @@ function createInMemoryPgPool() {
 
     if (sql.startsWith('UPDATE master_users SET last_login')) {
       return { rows: [], rowCount: 1 };
+    }
+
+    if (sql.startsWith('UPDATE master_users SET passwordless_enabled = TRUE WHERE id = $1')) {
+      const u = tables.master_users.find((r) => r.id === params[0]);
+      if (u) u.passwordless_enabled = true;
+      return { rows: [], rowCount: u ? 1 : 0 };
+    }
+
+    if (sql.startsWith('UPDATE master_users SET passwordless_enabled = $1 WHERE id = $2')) {
+      const u = tables.master_users.find((r) => r.id === params[1]);
+      if (u) u.passwordless_enabled = Boolean(params[0]);
+      return { rows: [], rowCount: u ? 1 : 0 };
+    }
+
+    if (sql.startsWith('UPDATE master_users SET totp_secret_encrypted = $1, totp_enabled = FALSE')) {
+      const u = tables.master_users.find((r) => r.id === params[1]);
+      if (u) {
+        u.totp_secret_encrypted = params[0];
+        u.totp_enabled = false;
+      }
+      return { rows: [], rowCount: u ? 1 : 0 };
+    }
+
+    if (sql.startsWith('UPDATE master_users SET totp_enabled = TRUE, totp_backup_codes_hash = $1')) {
+      const u = tables.master_users.find((r) => r.id === params[1]);
+      if (u) {
+        u.totp_enabled = true;
+        u.totp_backup_codes_hash = params[0];
+      }
+      return { rows: [], rowCount: u ? 1 : 0 };
+    }
+
+    if (sql.startsWith('UPDATE master_users SET totp_enabled = FALSE, totp_secret_encrypted = NULL')) {
+      const u = tables.master_users.find((r) => r.id === params[0]);
+      if (u) {
+        u.totp_enabled = false;
+        u.totp_secret_encrypted = null;
+        u.totp_backup_codes_hash = null;
+      }
+      return { rows: [], rowCount: u ? 1 : 0 };
+    }
+
+    if (sql.startsWith('UPDATE master_users SET totp_backup_codes_hash = $1 WHERE id = $2')) {
+      const u = tables.master_users.find((r) => r.id === params[1]);
+      if (u) u.totp_backup_codes_hash = params[0];
+      return { rows: [], rowCount: u ? 1 : 0 };
+    }
+
+    // biometric_devices
+    if (sql.includes('FROM biometric_devices WHERE user_id = $1 AND device_id = $2')) {
+      const found = tables.biometric_devices.find(
+        (d) => d.user_id === params[0] && d.device_id === params[1]
+      );
+      return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
+    }
+
+    if (sql.includes('FROM biometric_devices WHERE user_id = $1')) {
+      const list = tables.biometric_devices.filter((d) => d.user_id === params[0]);
+      return { rows: list, rowCount: list.length };
+    }
+
+    if (sql.startsWith('INSERT INTO biometric_devices')) {
+      const [id, user_id, device_id, device_name, device_secret_encrypted] = params;
+      const row = {
+        id,
+        user_id,
+        device_id,
+        device_name,
+        device_secret_encrypted,
+        created_at: new Date(),
+        last_used_at: new Date(),
+      };
+      tables.biometric_devices.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+
+    if (sql.startsWith('UPDATE biometric_devices SET device_name = $1')) {
+      const [device_name, device_secret_encrypted, id, user_id] = params;
+      const d = tables.biometric_devices.find((x) => x.id === id && x.user_id === user_id);
+      if (d) {
+        d.device_name = device_name;
+        d.device_secret_encrypted = device_secret_encrypted;
+        d.last_used_at = new Date();
+      }
+      return { rows: [], rowCount: d ? 1 : 0 };
+    }
+
+    if (sql.startsWith('UPDATE biometric_devices SET last_used_at = NOW()')) {
+      const d = tables.biometric_devices.find((x) => x.id === params[0]);
+      if (d) d.last_used_at = new Date();
+      return { rows: [], rowCount: d ? 1 : 0 };
+    }
+
+    if (sql.startsWith('DELETE FROM biometric_devices WHERE user_id = $1 AND device_id = $2')) {
+      const before = tables.biometric_devices.length;
+      tables.biometric_devices = tables.biometric_devices.filter(
+        (d) => !(d.user_id === params[0] && d.device_id === params[1])
+      );
+      return { rows: [], rowCount: before - tables.biometric_devices.length };
+    }
+
+    // auth_challenges
+    if (sql.startsWith('INSERT INTO auth_challenges')) {
+      const [id, user_id, device_id, nonce, expires_at] = params;
+      const row = {
+        id,
+        user_id,
+        device_id,
+        nonce,
+        used: false,
+        expires_at: new Date(expires_at),
+        created_at: new Date(),
+      };
+      tables.auth_challenges.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+
+    if (sql.includes('FROM auth_challenges WHERE id = $1 AND device_id = $2')) {
+      const found = tables.auth_challenges.find(
+        (c) => c.id === params[0] && c.device_id === params[1]
+      );
+      return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
+    }
+
+    if (sql.startsWith('UPDATE auth_challenges SET used = TRUE WHERE id = $1')) {
+      const c = tables.auth_challenges.find((x) => x.id === params[0]);
+      if (c) c.used = true;
+      return { rows: [], rowCount: c ? 1 : 0 };
     }
 
     // refresh_tokens: insert
@@ -1091,6 +1225,165 @@ async function runTests() {
     assert.strictEqual(obsJson.dbStatus, 'CONNECTED');
     assert.ok(obsJson.sampleWindowSize > 0);
     console.log('  ✓ Auditoria (audit_logs), resumo SLA Multi-Cloud e /api/observability/health aprovados.');
+
+    // 9. Segurança Avançada: Login Passwordless (Biometria HMAC-SHA256) + 2FA (TOTP RFC 6238)
+    console.log('\n9. Verificando Login Passwordless (HMAC-SHA256) e 2FA TOTP (RFC 6238):');
+    const totpService = require('./totpService');
+
+    // 9.1 Enroll Passwordless Device
+    const deviceId = 'cw-testdev001';
+    const enrollRes = await fetch(`${baseUrl}/api/auth/passwordless/enroll`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        deviceId,
+        deviceName: 'Pixel Test Android',
+      }),
+    });
+    assert.strictEqual(enrollRes.status, 201, 'Enroll passwordless deve retornar 201');
+    const enrollJson = await enrollRes.json();
+    assert.ok(enrollJson.deviceSecret && enrollJson.deviceSecret.length >= 64);
+
+    // 9.2 Challenge + Verify HMAC-SHA256 + Anti-Replay
+    const chlRes = await fetch(`${baseUrl}/api/auth/passwordless/challenge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: userACreds.username, deviceId }),
+    });
+    assert.strictEqual(chlRes.status, 200, 'Challenge deve retornar 200');
+    const chlJson = await chlRes.json();
+    assert.ok(chlJson.challengeId && chlJson.nonce);
+
+    const validSig = crypto
+      .createHmac('sha256', enrollJson.deviceSecret)
+      .update(chlJson.nonce)
+      .digest('hex');
+
+    const verifyRes = await fetch(`${baseUrl}/api/auth/passwordless/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        challengeId: chlJson.challengeId,
+        deviceId,
+        signature: validSig,
+      }),
+    });
+    assert.strictEqual(verifyRes.status, 200, 'Verify passwordless deve retornar 200');
+    const verifyJson = await verifyRes.json();
+    assert.ok(verifyJson.accessToken && verifyJson.refreshToken);
+
+    // Replay com o mesmo challengeId deve falhar com 401
+    const replayRes = await fetch(`${baseUrl}/api/auth/passwordless/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        challengeId: chlJson.challengeId,
+        deviceId,
+        signature: validSig,
+      }),
+    });
+    assert.strictEqual(replayRes.status, 401, 'Replay de challenge deve retornar 401');
+    console.log('  ✓ Passwordless Enroll + Challenge-Response HMAC-SHA256 + Anti-Replay aprovados.');
+
+    // 9.3 Setup 2FA TOTP + QR Code + Verify Setup + 6 Backup Codes
+    const setup2faRes = await fetch(`${baseUrl}/api/auth/2fa/setup`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.strictEqual(setup2faRes.status, 200);
+    const setup2faJson = await setup2faRes.json();
+    assert.ok(setup2faJson.secret && setup2faJson.otpauthUrl.startsWith('otpauth://totp/CloudWatch:'));
+    assert.ok(setup2faJson.qrCodeDataUrl && setup2faJson.qrCodeDataUrl.startsWith('data:image/png;base64,'));
+
+    const currentOtp = totpService.generateCurrentTotpCode(setup2faJson.secret);
+    const verifySetupRes = await fetch(`${baseUrl}/api/auth/2fa/verify-setup`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: currentOtp }),
+    });
+    assert.strictEqual(verifySetupRes.status, 200, 'Ativacao 2FA deve retornar 200');
+    const verifySetupJson = await verifySetupRes.json();
+    assert.strictEqual(verifySetupJson.enabled, true);
+    assert.strictEqual(verifySetupJson.backupCodes.length, 6);
+
+    // 9.4 Login tradicional com 2FA ativo deve exigir tempToken (e tempToken nao pode acessar rotas protegidas!)
+    const login2faRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: userACreds.username,
+        password: userACreds.password,
+      }),
+    });
+    assert.strictEqual(login2faRes.status, 200);
+    const login2faJson = await login2faRes.json();
+    assert.strictEqual(login2faJson.requires2FA, true);
+    assert.ok(login2faJson.tempToken && !login2faJson.accessToken);
+
+    const blockedTempRes = await fetch(`${baseUrl}/api/auth/security-status`, {
+      headers: { Authorization: `Bearer ${login2faJson.tempToken}` },
+    });
+    assert.strictEqual(blockedTempRes.status, 401, 'tempToken scope=2fa_pending nao pode acessar rotas protegidas');
+
+    // 9.5 Login Passwordless com 2FA ativo tambem deve retornar requires2FA: true
+    const chl2Res = await fetch(`${baseUrl}/api/auth/passwordless/challenge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: userACreds.username, deviceId }),
+    });
+    const chl2Json = await chl2Res.json();
+    const sig2 = crypto.createHmac('sha256', enrollJson.deviceSecret).update(chl2Json.nonce).digest('hex');
+    const pw2faRes = await fetch(`${baseUrl}/api/auth/passwordless/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeId: chl2Json.challengeId, deviceId, signature: sig2 }),
+    });
+    const pw2faJson = await pw2faRes.json();
+    assert.strictEqual(pw2faJson.requires2FA, true);
+    assert.strictEqual(pw2faJson.authMethod, 'PASSWORDLESS_BIOMETRIC');
+
+    // 9.6 Validacao do login 2FA com Backup Code de uso unico (e bloqueio de reuso)
+    const firstBackupCode = verifySetupJson.backupCodes[0];
+    const validateBackupRes = await fetch(`${baseUrl}/api/auth/2fa/validate-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tempToken: pw2faJson.tempToken, code: firstBackupCode }),
+    });
+    assert.strictEqual(validateBackupRes.status, 200, 'Backup code valido deve concluir login 2FA');
+    const validateBackupJson = await validateBackupRes.json();
+    assert.strictEqual(validateBackupJson.usedBackupCode, true);
+    assert.ok(validateBackupJson.accessToken);
+
+    const reuseBackupRes = await fetch(`${baseUrl}/api/auth/2fa/validate-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tempToken: login2faJson.tempToken, code: firstBackupCode }),
+    });
+    assert.strictEqual(reuseBackupRes.status, 401, 'Backup code ja usado deve ser rejeitado com 401');
+
+    // 9.7 Desativar 2FA + Revogar dispositivo Passwordless
+    const disableRes = await fetch(`${baseUrl}/api/auth/2fa/disable`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code: totpService.generateCurrentTotpCode(setup2faJson.secret) }),
+    });
+    assert.strictEqual(disableRes.status, 200);
+
+    const revokeDevRes = await fetch(`${baseUrl}/api/auth/passwordless/enroll/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.strictEqual(revokeDevRes.status, 200);
+    console.log('  ✓ 2FA TOTP (QR Code + Backup Codes uso unico + Bloqueio tempToken + Disable/Revoke) aprovados.');
 
     console.log('\n==============================================================');
     console.log('TODOS OS TESTES DE SEGURANCA, MULTI-CLOUD E SPRINT 3 PASSARAM!');

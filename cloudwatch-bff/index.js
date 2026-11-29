@@ -30,6 +30,7 @@ const ociClient = require('./ociClient');
 const {
   OCI_READONLY_POLICIES_HINT,
   encryptCredentials,
+  decryptCredentials,
   isOwnerUsername,
   validateOciCredentials,
   parsePrivateKeyAndComputeFingerprint,
@@ -47,6 +48,7 @@ const {
 const awsService = require('./awsService');
 const gcpService = require('./gcpService');
 const { dispatchAlertPushIfConfigured } = require('./fcmDispatcher');
+const totpService = require('./totpService');
 
 const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -423,11 +425,14 @@ function requireAuth(req, res, next) {
 
   try {
     const payload = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] });
-    if (!payload || typeof payload !== 'object' || !payload.sub) {
+    if (!payload || typeof payload !== 'object' || !payload.sub || payload.scope === '2fa_pending') {
       return res.status(401).json({
         success: false,
-        code: 'INVALID_TOKEN',
-        error: 'Token de acesso inválido.',
+        code: payload && payload.scope === '2fa_pending' ? 'TWO_FACTOR_REQUIRED' : 'INVALID_TOKEN',
+        error:
+          payload && payload.scope === '2fa_pending'
+            ? 'Verificacao de dois fatores (2FA) pendente.'
+            : 'Token de acesso inválido.',
       });
     }
 
@@ -457,6 +462,9 @@ app.use('/api', (req, res, next) => {
     { method: 'POST', regex: /^\/auth\/login\/?$/ },
     { method: 'POST', regex: /^\/auth\/refresh\/?$/ },
     { method: 'POST', regex: /^\/auth\/logout\/?$/ },
+    { method: 'POST', regex: /^\/auth\/passwordless\/challenge\/?$/ },
+    { method: 'POST', regex: /^\/auth\/passwordless\/verify\/?$/ },
+    { method: 'POST', regex: /^\/auth\/2fa\/validate-login\/?$/ },
     { method: 'GET', regex: /^\/oci\/pair\/[A-Za-z0-9]{6,24}\/script\/?$/ },
     { method: 'POST', regex: /^\/oci\/pair\/[A-Za-z0-9]{6,24}\/?$/ },
   ];
@@ -491,7 +499,11 @@ async function initDatabase() {
       );
 
       ALTER TABLE master_users
-        ADD COLUMN IF NOT EXISTS role VARCHAR(32) NOT NULL DEFAULT 'USER';
+        ADD COLUMN IF NOT EXISTS role VARCHAR(32) NOT NULL DEFAULT 'USER',
+        ADD COLUMN IF NOT EXISTS totp_secret_encrypted TEXT,
+        ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS totp_backup_codes_hash TEXT,
+        ADD COLUMN IF NOT EXISTS passwordless_enabled BOOLEAN DEFAULT FALSE;
 
       CREATE TABLE IF NOT EXISTS refresh_tokens (
         id VARCHAR(64) PRIMARY KEY,
@@ -612,9 +624,34 @@ async function initDatabase() {
         UNIQUE (user_id, token)
       );
       CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON device_tokens(user_id);
+
+      -- SPRINT 3 SEGURANCA AVANCADA: Dispositivos Biometricos Passwordless (HMAC-SHA256)
+      CREATE TABLE IF NOT EXISTS biometric_devices (
+        id VARCHAR(64) PRIMARY KEY,
+        user_id VARCHAR(64) NOT NULL REFERENCES master_users(id) ON DELETE CASCADE,
+        device_id VARCHAR(128) NOT NULL,
+        device_name VARCHAR(128),
+        device_secret_encrypted TEXT NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        last_used_at TIMESTAMP WITH TIME ZONE,
+        UNIQUE (user_id, device_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_biometric_devices_user ON biometric_devices(user_id);
+
+      -- SPRINT 3 SEGURANCA AVANCADA: Desafios de Uso Unico (Anti-Replay 2 min)
+      CREATE TABLE IF NOT EXISTS auth_challenges (
+        id VARCHAR(64) PRIMARY KEY,
+        user_id VARCHAR(64) NOT NULL REFERENCES master_users(id) ON DELETE CASCADE,
+        device_id VARCHAR(128) NOT NULL,
+        nonce VARCHAR(128) NOT NULL,
+        used BOOLEAN DEFAULT FALSE,
+        expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_auth_challenges_user_device ON auth_challenges(user_id, device_id);
     `);
 
-    console.log('[PostgreSQL] Schema sincronizado com sucesso (Sprints 1, 2 e 3).');
+    console.log('[PostgreSQL] Schema sincronizado com sucesso (Sprints 1, 2 e 3 + Passwordless/2FA).');
   } catch (err) {
     console.warn('[PostgreSQL] Aviso ao inicializar schema:', err.message);
   }
@@ -641,7 +678,7 @@ async function recordAuditLog({
        RETURNING id, user_id, provider, instance_id, instance_name, action, status, details, trace_id, created_at;`,
       [
         String(userId),
-        ['OCI', 'AWS', 'GCP'].includes(cleanProvider) ? cleanProvider : 'OCI',
+        ['OCI', 'AWS', 'GCP', 'AUTH'].includes(cleanProvider) ? cleanProvider : 'OCI',
         instanceId ? String(instanceId).slice(0, 255) : null,
         instanceName ? String(instanceName).slice(0, 255) : null,
         String(action).slice(0, 32),
@@ -746,6 +783,22 @@ app.post('/api/auth/register', authRateLimiter, async (req, res) => {
   }
 });
 
+function signTwoFactorTempToken(user, authMethod = 'PASSWORD') {
+  return jwt.sign(
+    {
+      sub: user.id,
+      username: user.username,
+      scope: '2fa_pending',
+      authMethod,
+    },
+    getJwtSecret(),
+    {
+      expiresIn: '5m',
+      algorithm: 'HS256',
+    }
+  );
+}
+
 app.post('/api/auth/login', authRateLimiter, async (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -760,7 +813,7 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
 
   try {
     const result = await pool.query(
-      `SELECT id, username, email, role, created_at, password_hash
+      `SELECT id, username, email, role, created_at, password_hash, totp_enabled
        FROM master_users
        WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($1)
        LIMIT 1;`,
@@ -797,6 +850,17 @@ app.post('/api/auth/login', authRateLimiter, async (req, res) => {
         success: false,
         code: 'INVALID_CREDENTIALS',
         error: 'Usuário ou senha inválidos.',
+      });
+    }
+
+    // Se o usuario ativou 2FA (TOTP), exige o segundo fator antes de emitir tokens definitivos
+    if (Boolean(user.totp_enabled)) {
+      const tempToken = signTwoFactorTempToken(user, 'PASSWORD');
+      return res.json({
+        success: true,
+        requires2FA: true,
+        tempToken,
+        authMethod: 'PASSWORD',
       });
     }
 
@@ -961,6 +1025,752 @@ app.post('/api/auth/logout', authRateLimiter, async (req, res) => {
     return res.status(500).json({
       success: false,
       error: 'Falha ao encerrar sessão.',
+    });
+  }
+});
+
+// ============================================================================
+// 7B. SEGURANCA AVANCADA: PASSWORDLESS (BIOMETRIA HMAC-SHA256) + 2FA (TOTP)
+// ============================================================================
+const passwordlessEnrollSchema = z.object({
+  deviceId: z.string().trim().min(6).max(128),
+  deviceName: z.string().trim().max(128).optional(),
+  deviceSecret: z.string().trim().min(32).max(128).optional(),
+});
+
+const passwordlessChallengeSchema = z.object({
+  identifier: z.string().trim().min(1).max(255),
+  deviceId: z.string().trim().min(6).max(128),
+});
+
+const passwordlessVerifySchema = z.object({
+  challengeId: z.string().trim().min(6).max(64),
+  deviceId: z.string().trim().min(6).max(128),
+  signature: z.string().trim().regex(/^[a-fA-F0-9]{64}$/, 'Assinatura HMAC-SHA256 invalida.'),
+});
+
+const totpCodeSchema = z.object({
+  code: z.string().trim().min(6).max(32),
+});
+
+const totpValidateLoginSchema = z.object({
+  tempToken: z.string().trim().min(20).max(2048),
+  code: z.string().trim().min(6).max(32),
+});
+
+function parseStoredBackupHashes(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (_e) {
+    return [];
+  }
+}
+
+app.get('/api/auth/security-status', requireAuth, async (req, res) => {
+  try {
+    const userRes = await pool.query(
+      `SELECT id, username, totp_enabled, passwordless_enabled, totp_backup_codes_hash
+       FROM master_users
+       WHERE id = $1
+       LIMIT 1;`,
+      [req.user.id]
+    );
+    if (userRes.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        error: 'Usuario nao encontrado.',
+      });
+    }
+
+    const devicesRes = await pool.query(
+      `SELECT id, device_id, device_name, created_at, last_used_at
+       FROM biometric_devices
+       WHERE user_id = $1
+       ORDER BY created_at DESC;`,
+      [req.user.id]
+    );
+
+    const userRow = userRes.rows[0];
+    const backupHashes = parseStoredBackupHashes(userRow.totp_backup_codes_hash);
+
+    return res.json({
+      success: true,
+      passwordlessEnabled: Boolean(userRow.passwordless_enabled) && devicesRes.rows.length > 0,
+      totpEnabled: Boolean(userRow.totp_enabled),
+      backupCodesRemaining: backupHashes.length,
+      enrolledDevices: devicesRes.rows.map((d) => ({
+        id: d.id,
+        deviceId: d.device_id,
+        deviceName: d.device_name || 'Dispositivo Android',
+        createdAt: d.created_at instanceof Date ? d.created_at.toISOString() : d.created_at,
+        lastUsedAt: d.last_used_at instanceof Date ? d.last_used_at.toISOString() : d.last_used_at,
+      })),
+    });
+  } catch (err) {
+    console.error('[BFF Security] Erro em GET /api/auth/security-status:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao consultar configuracoes de seguranca.',
+    });
+  }
+});
+
+app.post('/api/auth/passwordless/enroll', requireAuth, async (req, res) => {
+  const parsed = passwordlessEnrollSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      code: 'VALIDATION_ERROR',
+      error: formatZodError(parsed.error),
+    });
+  }
+
+  const { deviceId, deviceName } = parsed.data;
+  const deviceSecret = parsed.data.deviceSecret || crypto.randomBytes(32).toString('hex');
+  const encryptedSecret = encryptCredentials({ secret: deviceSecret });
+  const recordId = `bio-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+  const safeDeviceName = deviceName || 'Android Biometric Device';
+
+  try {
+    const existing = await pool.query(
+      `SELECT id FROM biometric_devices
+       WHERE user_id = $1 AND device_id = $2
+       LIMIT 1;`,
+      [req.user.id, deviceId]
+    );
+
+    if (existing.rows.length > 0) {
+      await pool.query(
+        `UPDATE biometric_devices
+         SET device_name = $1, device_secret_encrypted = $2, last_used_at = NOW()
+         WHERE id = $3 AND user_id = $4;`,
+        [safeDeviceName, encryptedSecret, existing.rows[0].id, req.user.id]
+      );
+    } else {
+      await pool.query(
+        `INSERT INTO biometric_devices (id, user_id, device_id, device_name, device_secret_encrypted, created_at, last_used_at)
+         VALUES ($1, $2, $3, $4, $5, NOW(), NOW());`,
+        [recordId, req.user.id, deviceId, safeDeviceName, encryptedSecret]
+      );
+    }
+
+    await pool.query(
+      'UPDATE master_users SET passwordless_enabled = TRUE WHERE id = $1;',
+      [req.user.id]
+    );
+
+    await recordAuditLog({
+      userId: req.user.id,
+      provider: 'AUTH',
+      instanceId: deviceId,
+      instanceName: safeDeviceName,
+      action: 'ENROLL_PASSWORDLESS',
+      status: 'SUCCESS',
+      details: `Dispositivo biometrico (${safeDeviceName}) registrado para login sem senha.`,
+      traceId: req.traceId,
+    });
+
+    return res.status(201).json({
+      success: true,
+      deviceId,
+      deviceName: safeDeviceName,
+      deviceSecret,
+      enrolledAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    console.error('[BFF Passwordless] Erro em /enroll:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao registrar dispositivo biometrico.',
+    });
+  }
+});
+
+app.delete('/api/auth/passwordless/enroll/:deviceId', requireAuth, async (req, res) => {
+  const deviceId = String(req.params.deviceId || '').trim();
+  if (!deviceId) {
+    return res.status(400).json({
+      success: false,
+      error: 'Identificador do dispositivo obrigatorio.',
+    });
+  }
+
+  try {
+    await pool.query(
+      'DELETE FROM biometric_devices WHERE user_id = $1 AND device_id = $2;',
+      [req.user.id, deviceId]
+    );
+
+    const remainingRes = await pool.query(
+      'SELECT id FROM biometric_devices WHERE user_id = $1;',
+      [req.user.id]
+    );
+    const stillEnabled = remainingRes.rows.length > 0;
+
+    await pool.query(
+      'UPDATE master_users SET passwordless_enabled = $1 WHERE id = $2;',
+      [stillEnabled, req.user.id]
+    );
+
+    await recordAuditLog({
+      userId: req.user.id,
+      provider: 'AUTH',
+      instanceId: deviceId,
+      instanceName: deviceId,
+      action: 'REVOKE_PASSWORDLESS',
+      status: 'SUCCESS',
+      details: 'Dispositivo biometrico revogado para login sem senha.',
+      traceId: req.traceId,
+    });
+
+    return res.json({
+      success: true,
+      passwordlessEnabled: stillEnabled,
+      remainingDevices: remainingRes.rows.length,
+    });
+  } catch (err) {
+    console.error('[BFF Passwordless] Erro em DELETE /enroll/:deviceId:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao revogar dispositivo biometrico.',
+    });
+  }
+});
+
+app.post('/api/auth/passwordless/challenge', authRateLimiter, async (req, res) => {
+  const parsed = passwordlessChallengeSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      code: 'VALIDATION_ERROR',
+      error: formatZodError(parsed.error),
+    });
+  }
+
+  const { identifier, deviceId } = parsed.data;
+
+  try {
+    const userRes = await pool.query(
+      `SELECT id, username, email
+       FROM master_users
+       WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($1)
+       LIMIT 1;`,
+      [identifier]
+    );
+
+    if (userRes.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        code: 'DEVICE_NOT_ENROLLED',
+        error: 'Dispositivo nao habilitado para login sem senha nesta conta.',
+      });
+    }
+
+    const user = userRes.rows[0];
+    const devRes = await pool.query(
+      `SELECT id, device_id
+       FROM biometric_devices
+       WHERE user_id = $1 AND device_id = $2
+       LIMIT 1;`,
+      [user.id, deviceId]
+    );
+
+    if (devRes.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        code: 'DEVICE_NOT_ENROLLED',
+        error: 'Este aparelho nao esta registrado para login biometrico sem senha.',
+      });
+    }
+
+    const challengeId = `chl-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
+    const nonce = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + 2 * 60 * 1000); // 2 minutos
+
+    await pool.query(
+      `INSERT INTO auth_challenges (id, user_id, device_id, nonce, used, expires_at, created_at)
+       VALUES ($1, $2, $3, $4, FALSE, $5, NOW());`,
+      [challengeId, user.id, deviceId, nonce, expiresAt]
+    );
+
+    return res.json({
+      success: true,
+      challengeId,
+      nonce,
+      expiresInSeconds: 120,
+    });
+  } catch (err) {
+    console.error('[BFF Passwordless] Erro em /challenge:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao gerar desafio criptografico.',
+    });
+  }
+});
+
+app.post('/api/auth/passwordless/verify', authRateLimiter, async (req, res) => {
+  const parsed = passwordlessVerifySchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      code: 'VALIDATION_ERROR',
+      error: formatZodError(parsed.error),
+    });
+  }
+
+  const { challengeId, deviceId, signature } = parsed.data;
+
+  try {
+    const chlRes = await pool.query(
+      `SELECT id, user_id, device_id, nonce, used, expires_at
+       FROM auth_challenges
+       WHERE id = $1 AND device_id = $2
+       LIMIT 1;`,
+      [challengeId, deviceId]
+    );
+
+    if (chlRes.rows.length === 0) {
+      return res.status(401).json({
+        success: false,
+        code: 'INVALID_CHALLENGE',
+        error: 'Desafio biometrico invalido ou inexistente.',
+      });
+    }
+
+    const challenge = chlRes.rows[0];
+    if (challenge.used) {
+      return res.status(401).json({
+        success: false,
+        code: 'CHALLENGE_ALREADY_USED',
+        error: 'Desafio ja utilizado. Solicite uma nova autenticacao biometrica.',
+      });
+    }
+
+    if (new Date(challenge.expires_at).getTime() <= Date.now()) {
+      return res.status(401).json({
+        success: false,
+        code: 'CHALLENGE_EXPIRED',
+        error: 'Desafio biometrico expirado. Tente novamente.',
+      });
+    }
+
+    const devRes = await pool.query(
+      `SELECT id, device_name, device_secret_encrypted
+       FROM biometric_devices
+       WHERE user_id = $1 AND device_id = $2
+       LIMIT 1;`,
+      [challenge.user_id, deviceId]
+    );
+
+    if (devRes.rows.length === 0) {
+      return res.status(401).json({
+        success: false,
+        code: 'DEVICE_REVOKED',
+        error: 'Dispositivo biometrico revogado.',
+      });
+    }
+
+    const deviceRow = devRes.rows[0];
+    const decryptedObj = decryptCredentials(deviceRow.device_secret_encrypted);
+    const deviceSecret = String((decryptedObj && decryptedObj.secret) || '');
+
+    const expectedHex = crypto
+      .createHmac('sha256', deviceSecret)
+      .update(String(challenge.nonce))
+      .digest('hex')
+      .toLowerCase();
+    const receivedHex = String(signature).toLowerCase();
+
+    const expectedBuf = Buffer.from(expectedHex, 'utf8');
+    const receivedBuf = Buffer.from(receivedHex, 'utf8');
+    const isMatch =
+      expectedBuf.length === receivedBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, receivedBuf);
+
+    // Marca o desafio como utilizado independentemente do sucesso (anti-replay estrito)
+    await pool.query('UPDATE auth_challenges SET used = TRUE WHERE id = $1;', [challenge.id]);
+
+    if (!isMatch) {
+      await recordAuditLog({
+        userId: challenge.user_id,
+        provider: 'AUTH',
+        instanceId: deviceId,
+        instanceName: deviceRow.device_name || deviceId,
+        action: 'PASSWORDLESS_LOGIN',
+        status: 'FAILED',
+        details: 'Assinatura HMAC-SHA256 divergente no desafio biometrico.',
+        traceId: req.traceId,
+      });
+      return res.status(401).json({
+        success: false,
+        code: 'INVALID_SIGNATURE',
+        error: 'Assinatura criptografica invalida. Autenticacao recusada.',
+      });
+    }
+
+    await pool
+      .query('UPDATE biometric_devices SET last_used_at = NOW() WHERE id = $1;', [deviceRow.id])
+      .catch(() => {});
+
+    const userRes = await pool.query(
+      `SELECT id, username, email, role, created_at, totp_enabled
+       FROM master_users
+       WHERE id = $1
+       LIMIT 1;`,
+      [challenge.user_id]
+    );
+
+    if (userRes.rows.length === 0) {
+      return res.status(401).json({
+        success: false,
+        error: 'Conta nao encontrada.',
+      });
+    }
+
+    const user = userRes.rows[0];
+
+    if (Boolean(user.totp_enabled)) {
+      const tempToken = signTwoFactorTempToken(user, 'PASSWORDLESS_BIOMETRIC');
+      return res.json({
+        success: true,
+        requires2FA: true,
+        tempToken,
+        authMethod: 'PASSWORDLESS_BIOMETRIC',
+      });
+    }
+
+    await pool.query('UPDATE master_users SET last_login = NOW() WHERE id = $1;', [user.id]).catch(() => {});
+    const tokens = await issueTokenPair(user);
+
+    await recordAuditLog({
+      userId: user.id,
+      provider: 'AUTH',
+      instanceId: deviceId,
+      instanceName: deviceRow.device_name || deviceId,
+      action: 'PASSWORDLESS_LOGIN',
+      status: 'SUCCESS',
+      details: 'Autenticacao Passwordless via Biometria + HMAC-SHA256 concluida.',
+      traceId: req.traceId,
+    });
+
+    return res.json({
+      success: true,
+      authMethod: 'PASSWORDLESS_BIOMETRIC',
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresIn: tokens.expiresIn,
+      user: serializeUser(user),
+    });
+  } catch (err) {
+    console.error('[BFF Passwordless] Erro em /verify:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha interna ao validar desafio biometrico.',
+    });
+  }
+});
+
+app.post('/api/auth/2fa/setup', requireAuth, async (req, res) => {
+  try {
+    const userRes = await pool.query(
+      'SELECT id, username, email FROM master_users WHERE id = $1 LIMIT 1;',
+      [req.user.id]
+    );
+    if (userRes.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        error: 'Usuario nao encontrado.',
+      });
+    }
+
+    const user = userRes.rows[0];
+    const secret = totpService.generateTotpSecret();
+    const otpauthUrl = totpService.buildOtpAuthUri(user.username || user.email, secret, 'CloudWatch');
+    const qrCodeDataUrl = await totpService.generateQrCodeDataUrl(otpauthUrl);
+    const encryptedSecret = encryptCredentials({ secret });
+
+    await pool.query(
+      `UPDATE master_users
+       SET totp_secret_encrypted = $1, totp_enabled = FALSE
+       WHERE id = $2;`,
+      [encryptedSecret, req.user.id]
+    );
+
+    return res.json({
+      success: true,
+      secret,
+      otpauthUrl,
+      qrCodeDataUrl,
+    });
+  } catch (err) {
+    console.error('[BFF 2FA] Erro em /setup:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao iniciar configuracao 2FA (TOTP).',
+    });
+  }
+});
+
+app.post('/api/auth/2fa/verify-setup', requireAuth, async (req, res) => {
+  const parsed = totpCodeSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      code: 'VALIDATION_ERROR',
+      error: 'Informe o codigo de 6 digitos do aplicativo autenticador.',
+    });
+  }
+
+  try {
+    const userRes = await pool.query(
+      'SELECT id, username, totp_secret_encrypted FROM master_users WHERE id = $1 LIMIT 1;',
+      [req.user.id]
+    );
+    if (userRes.rows.length === 0 || !userRes.rows[0].totp_secret_encrypted) {
+      return res.status(400).json({
+        success: false,
+        code: 'TOTP_NOT_INITIALIZED',
+        error: 'Inicie primeiro a configuracao do 2FA para gerar a chave secreta.',
+      });
+    }
+
+    const decrypted = decryptCredentials(userRes.rows[0].totp_secret_encrypted);
+    const secret = String((decrypted && decrypted.secret) || '');
+    const isValid = totpService.verifyTotpCode(secret, parsed.data.code, 1);
+
+    if (!isValid) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_TOTP_CODE',
+        error: 'Codigo TOTP invalido ou expirado. Verifique o relogio do aparelho e tente novamente.',
+      });
+    }
+
+    const { plainCodes, hashedCodes } = totpService.generateBackupCodes(6);
+
+    await pool.query(
+      `UPDATE master_users
+       SET totp_enabled = TRUE, totp_backup_codes_hash = $1
+       WHERE id = $2;`,
+      [JSON.stringify(hashedCodes), req.user.id]
+    );
+
+    await recordAuditLog({
+      userId: req.user.id,
+      provider: 'AUTH',
+      instanceId: '2fa-totp',
+      instanceName: userRes.rows[0].username,
+      action: 'ENABLE_2FA',
+      status: 'SUCCESS',
+      details: 'Autenticacao em 2 Fatores (TOTP RFC 6238) ativada com 6 codigos de recuperacao.',
+      traceId: req.traceId,
+    });
+
+    return res.json({
+      success: true,
+      enabled: true,
+      backupCodes: plainCodes,
+    });
+  } catch (err) {
+    console.error('[BFF 2FA] Erro em /verify-setup:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao confirmar ativacao do 2FA.',
+    });
+  }
+});
+
+app.post('/api/auth/2fa/disable', requireAuth, async (req, res) => {
+  const parsed = totpCodeSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      code: 'VALIDATION_ERROR',
+      error: 'Informe o codigo TOTP atual ou um codigo de recuperacao valido.',
+    });
+  }
+
+  try {
+    const userRes = await pool.query(
+      `SELECT id, username, totp_enabled, totp_secret_encrypted, totp_backup_codes_hash
+       FROM master_users
+       WHERE id = $1
+       LIMIT 1;`,
+      [req.user.id]
+    );
+
+    if (userRes.rows.length === 0 || !userRes.rows[0].totp_enabled) {
+      return res.status(400).json({
+        success: false,
+        error: 'O 2FA ja esta desativado nesta conta.',
+      });
+    }
+
+    const userRow = userRes.rows[0];
+    const decrypted = userRow.totp_secret_encrypted
+      ? decryptCredentials(userRow.totp_secret_encrypted)
+      : {};
+    const secret = String((decrypted && decrypted.secret) || '');
+    const backupHashes = parseStoredBackupHashes(userRow.totp_backup_codes_hash);
+
+    const isTotpOk = totpService.verifyTotpCode(secret, parsed.data.code, 1);
+    const backupCheck = isTotpOk
+      ? { matched: false, remainingHashes: backupHashes }
+      : totpService.verifyAndConsumeBackupCode(backupHashes, parsed.data.code);
+
+    if (!isTotpOk && !backupCheck.matched) {
+      return res.status(401).json({
+        success: false,
+        code: 'INVALID_2FA_CODE',
+        error: 'Codigo TOTP ou codigo de recuperacao invalido.',
+      });
+    }
+
+    await pool.query(
+      `UPDATE master_users
+       SET totp_enabled = FALSE, totp_secret_encrypted = NULL, totp_backup_codes_hash = NULL
+       WHERE id = $1;`,
+      [req.user.id]
+    );
+
+    await recordAuditLog({
+      userId: req.user.id,
+      provider: 'AUTH',
+      instanceId: '2fa-totp',
+      instanceName: userRow.username,
+      action: 'DISABLE_2FA',
+      status: 'SUCCESS',
+      details: 'Autenticacao em 2 Fatores (TOTP) desativada pelo usuario.',
+      traceId: req.traceId,
+    });
+
+    return res.json({
+      success: true,
+      enabled: false,
+    });
+  } catch (err) {
+    console.error('[BFF 2FA] Erro em /disable:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao desativar 2FA.',
+    });
+  }
+});
+
+app.post('/api/auth/2fa/validate-login', authRateLimiter, async (req, res) => {
+  const parsed = totpValidateLoginSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      code: 'VALIDATION_ERROR',
+      error: 'Token temporario e codigo 2FA sao obrigatorios.',
+    });
+  }
+
+  const { tempToken, code } = parsed.data;
+  let payload;
+  try {
+    payload = jwt.verify(tempToken, getJwtSecret(), { algorithms: ['HS256'] });
+  } catch (_jwtErr) {
+    return res.status(401).json({
+      success: false,
+      code: 'TEMP_TOKEN_EXPIRED',
+      error: 'Sessao temporaria de 2FA expirada. Inicie o login novamente.',
+    });
+  }
+
+  if (!payload || payload.scope !== '2fa_pending' || !payload.sub) {
+    return res.status(401).json({
+      success: false,
+      code: 'INVALID_TEMP_TOKEN',
+      error: 'Token de verificacao 2FA invalido.',
+    });
+  }
+
+  try {
+    const userRes = await pool.query(
+      `SELECT id, username, email, role, created_at, totp_enabled, totp_secret_encrypted, totp_backup_codes_hash
+       FROM master_users
+       WHERE id = $1
+       LIMIT 1;`,
+      [String(payload.sub)]
+    );
+
+    if (userRes.rows.length === 0 || !userRes.rows[0].totp_enabled || !userRes.rows[0].totp_secret_encrypted) {
+      return res.status(401).json({
+        success: false,
+        code: 'TOTP_NOT_ENABLED',
+        error: '2FA nao configurado para este usuario.',
+      });
+    }
+
+    const user = userRes.rows[0];
+    const decrypted = decryptCredentials(user.totp_secret_encrypted);
+    const secret = String((decrypted && decrypted.secret) || '');
+    const backupHashes = parseStoredBackupHashes(user.totp_backup_codes_hash);
+
+    const isTotpOk = totpService.verifyTotpCode(secret, code, 1);
+    let usedBackupCode = false;
+
+    if (!isTotpOk) {
+      const backupCheck = totpService.verifyAndConsumeBackupCode(backupHashes, code);
+      if (!backupCheck.matched) {
+        await recordAuditLog({
+          userId: user.id,
+          provider: 'AUTH',
+          instanceId: '2fa-totp',
+          instanceName: user.username,
+          action: '2FA_FAILED',
+          status: 'FAILED',
+          details: 'Codigo 2FA (TOTP ou backup code) recusado durante login.',
+          traceId: req.traceId,
+        });
+        return res.status(401).json({
+          success: false,
+          code: 'INVALID_2FA_CODE',
+          error: 'Codigo 2FA invalido. Verifique o aplicativo autenticador ou utilize um codigo de recuperacao.',
+        });
+      }
+
+      usedBackupCode = true;
+      await pool.query(
+        'UPDATE master_users SET totp_backup_codes_hash = $1 WHERE id = $2;',
+        [JSON.stringify(backupCheck.remainingHashes), user.id]
+      );
+    }
+
+    await pool.query('UPDATE master_users SET last_login = NOW() WHERE id = $1;', [user.id]).catch(() => {});
+    const tokens = await issueTokenPair(user);
+
+    await recordAuditLog({
+      userId: user.id,
+      provider: 'AUTH',
+      instanceId: '2fa-totp',
+      instanceName: user.username,
+      action: 'LOGIN_2FA_VERIFIED',
+      status: 'SUCCESS',
+      details: usedBackupCode
+        ? 'Login concluido com codigo de recuperacao 2FA de uso unico.'
+        : `Login concluido com 2FA TOTP (${payload.authMethod || 'PASSWORD'}).`,
+      traceId: req.traceId,
+    });
+
+    return res.json({
+      success: true,
+      usedBackupCode,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresIn: tokens.expiresIn,
+      user: serializeUser(user),
+    });
+  } catch (err) {
+    console.error('[BFF 2FA] Erro em /validate-login:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha interna na verificacao 2FA.',
     });
   }
 });

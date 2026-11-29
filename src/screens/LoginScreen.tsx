@@ -14,19 +14,38 @@ import {
 import EncryptedStorage from 'react-native-encrypted-storage';
 import { useAuth } from '../context/AuthContext';
 import { AppImage } from '../components/common/AppImage';
-import { FingerprintIcon } from '../components/common/AppIcons';
+import { FingerprintIcon, GovernanceIcon } from '../components/common/AppIcons';
 
 export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
-  const { loginMaster, loginWithBiometrics, masterUser } = useAuth();
+  const {
+    loginMaster,
+    loginWithBiometrics,
+    loginPasswordless,
+    validateTwoFactorLogin,
+    hasPasswordlessDevice,
+    passwordlessIdentifier,
+    masterUser,
+  } = useAuth();
 
-  const [username, setUsername] = useState(masterUser?.username || '');
+  const [username, setUsername] = useState(masterUser?.username || passwordlessIdentifier || '');
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [isBioLoading, setIsBioLoading] = useState(false);
 
+  // Estado para segunda etapa de autenticacao 2FA (TOTP / Backup Code)
+  const [pending2faToken, setPending2faToken] = useState<string | null>(null);
+  const [pending2faMethod, setPending2faMethod] = useState<string>('PASSWORD');
+  const [twoFactorCode, setTwoFactorCode] = useState('');
+  const [useBackupCodeMode, setUseBackupCodeMode] = useState(false);
+  const [isValidating2fa, setIsValidating2fa] = useState(false);
+
   useEffect(() => {
     if (masterUser?.username) {
       setUsername((prev) => prev || masterUser.username);
+      return;
+    }
+    if (passwordlessIdentifier) {
+      setUsername((prev) => prev || passwordlessIdentifier);
       return;
     }
     let mounted = true;
@@ -42,11 +61,23 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
     return () => {
       mounted = false;
     };
-  }, [masterUser?.username]);
+  }, [masterUser?.username, passwordlessIdentifier]);
+
+  const navigateToHome = () => {
+    try {
+      if (typeof navigation.replace === 'function') {
+        navigation.replace('MainTabs');
+      } else {
+        navigation.navigate('MainTabs');
+      }
+    } catch (navErr) {
+      console.log('Navegacao efetuada por estado condicional:', navErr);
+    }
+  };
 
   const handlePasswordLogin = async () => {
     if (!username.trim() || !password.trim()) {
-      Alert.alert('Campos Obrigatórios', 'Informe seu usuário (ou e-mail) e senha para entrar.');
+      Alert.alert('Campos Obrigatorios', 'Informe seu usuario (ou e-mail) e senha para entrar.');
       return;
     }
 
@@ -54,41 +85,70 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
     const result = await loginMaster(username, password);
     setIsLoading(false);
 
+    if (result.success && result.requires2FA && result.tempToken) {
+      setPending2faToken(result.tempToken);
+      setPending2faMethod(result.authMethod || 'PASSWORD');
+      setTwoFactorCode('');
+      setUseBackupCodeMode(false);
+      return;
+    }
+
     if (result.success) {
-      try {
-        if (typeof navigation.replace === 'function') {
-          navigation.replace('MainTabs');
-        } else {
-          navigation.navigate('MainTabs');
-        }
-      } catch (navErr) {
-        console.log('Navegacao efetuada por estado condicional:', navErr);
-      }
+      navigateToHome();
     } else {
-      Alert.alert('Falha na Autenticação', result.error || 'Credenciais inválidas.');
+      Alert.alert('Falha na Autenticacao', result.error || 'Credenciais invalidas.');
     }
   };
 
   const handleBiometricLogin = async () => {
     setIsBioLoading(true);
-    const result = await loginWithBiometrics();
+    const result = hasPasswordlessDevice
+      ? await loginPasswordless(username.trim() || passwordlessIdentifier || undefined)
+      : await loginWithBiometrics();
     setIsBioLoading(false);
 
+    if (result.success && result.requires2FA && result.tempToken) {
+      setPending2faToken(result.tempToken);
+      setPending2faMethod(result.authMethod || 'PASSWORDLESS_BIOMETRIC');
+      setTwoFactorCode('');
+      setUseBackupCodeMode(false);
+      return;
+    }
+
     if (result.success) {
-      try {
-        if (typeof navigation.replace === 'function') {
-          navigation.replace('MainTabs');
-        } else {
-          navigation.navigate('MainTabs');
-        }
-      } catch (navErr) {
-        console.log('Navegacao efetuada por estado condicional:', navErr);
-      }
+      navigateToHome();
     } else {
       Alert.alert(
-        'Autenticação Biométrica',
-        result.error || 'Biometria cancelada ou indisponível neste dispositivo. Utilize sua senha para entrar.'
+        'Autenticacao Biometrica',
+        result.error ||
+          'Biometria cancelada ou indisponivel neste dispositivo. Utilize sua senha para entrar.'
       );
+    }
+  };
+
+  const handleVerifyTwoFactor = async () => {
+    if (!pending2faToken) return;
+    const cleanCode = twoFactorCode.trim();
+    if (cleanCode.length < 6) {
+      Alert.alert(
+        'Codigo Incompleto',
+        useBackupCodeMode
+          ? 'Informe um codigo de recuperacao valido (formato XXXX-XXXX).'
+          : 'Informe o codigo de 6 digitos do seu aplicativo autenticador.'
+      );
+      return;
+    }
+
+    setIsValidating2fa(true);
+    const res = await validateTwoFactorLogin(pending2faToken, cleanCode);
+    setIsValidating2fa(false);
+
+    if (res.success) {
+      setPending2faToken(null);
+      setTwoFactorCode('');
+      navigateToHome();
+    } else {
+      Alert.alert('Verificacao 2FA Recusada', res.error || 'Codigo invalido ou expirado.');
     }
   };
 
@@ -109,78 +169,166 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
           <Text style={styles.subtitle}>Autentique-se para gerenciar sua infraestrutura</Text>
         </View>
 
-        {/* Card Principal de Autenticacao */}
-        <View style={styles.loginCard}>
-          {/* Botao Primario: Acesso Biometrico Nativo */}
-          <TouchableOpacity
-            style={styles.biometricBtn}
-            onPress={handleBiometricLogin}
-            disabled={isBioLoading}
-            activeOpacity={0.8}
-          >
-            {isBioLoading ? (
-              <ActivityIndicator size="small" color="#FFFFFF" />
-            ) : (
-              <View style={styles.biometricBtnContent}>
-                <FingerprintIcon size={18} color="#FFFFFF" />
-                <Text style={styles.biometricBtnText}>Entrar com Biometria</Text>
+        {pending2faToken ? (
+          /* ETAPA 2: VERIFICACAO 2FA (TOTP RFC 6238 OU BACKUP CODE) */
+          <View style={styles.loginCard}>
+            <View style={styles.twoFaHeaderRow}>
+              <GovernanceIcon size={18} color="#93C5FD" focused />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.twoFaTitle}>Verificacao em 2 Fatores (2FA)</Text>
+                <Text style={styles.twoFaSub}>
+                  Primeiro fator validado via{' '}
+                  {pending2faMethod === 'PASSWORDLESS_BIOMETRIC'
+                    ? 'Biometria Passwordless'
+                    : 'Senha'}
+                </Text>
               </View>
-            )}
-          </TouchableOpacity>
+            </View>
 
-          <View style={styles.dividerRow}>
-            <View style={styles.dividerLine} />
-            <Text style={styles.dividerText}>OU ENTRE COM SENHA</Text>
-            <View style={styles.dividerLine} />
+            <Text style={styles.twoFaHelper}>
+              {useBackupCodeMode
+                ? 'Informe um dos codigos de recuperacao de uso unico gerados na ativacao do 2FA.'
+                : 'Digite o codigo de 6 digitos exibido no Google Authenticator, Authy ou Microsoft Authenticator.'}
+            </Text>
+
+            <View style={styles.formGroup}>
+              <Text style={styles.label}>
+                {useBackupCodeMode ? 'CODIGO DE RECUPERACAO (XXXX-XXXX)' : 'CODIGO TOTP (6 DIGITOS)'}
+              </Text>
+              <TextInput
+                style={[styles.input, styles.otpInput]}
+                value={twoFactorCode}
+                onChangeText={setTwoFactorCode}
+                placeholder={useBackupCodeMode ? 'ABCD-1234' : '000000'}
+                placeholderTextColor="#5F6368"
+                keyboardType={useBackupCodeMode ? 'default' : 'number-pad'}
+                autoCapitalize="characters"
+                maxLength={useBackupCodeMode ? 12 : 6}
+                autoFocus
+              />
+            </View>
+
+            <TouchableOpacity
+              style={[styles.biometricBtn, isValidating2fa && styles.loginBtnDisabled]}
+              onPress={handleVerifyTwoFactor}
+              disabled={isValidating2fa}
+              activeOpacity={0.85}
+            >
+              {isValidating2fa ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <Text style={styles.biometricBtnText}>Validar Codigo e Entrar</Text>
+              )}
+            </TouchableOpacity>
+
+            <View style={styles.twoFaFooterRow}>
+              <TouchableOpacity
+                onPress={() => {
+                  setUseBackupCodeMode((prev) => !prev);
+                  setTwoFactorCode('');
+                }}
+                activeOpacity={0.7}
+              >
+                <Text style={styles.twoFaToggleLink}>
+                  {useBackupCodeMode ? 'Usar codigo do autenticador' : 'Usar codigo de recuperacao'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={() => {
+                  setPending2faToken(null);
+                  setTwoFactorCode('');
+                }}
+                activeOpacity={0.7}
+              >
+                <Text style={styles.twoFaCancelLink}>Cancelar</Text>
+              </TouchableOpacity>
+            </View>
           </View>
+        ) : (
+          /* ETAPA 1: PASSWORDLESS BIOMETRICO + FALLBACK POR SENHA */
+          <View style={styles.loginCard}>
+            <TouchableOpacity
+              style={styles.biometricBtn}
+              onPress={handleBiometricLogin}
+              disabled={isBioLoading}
+              activeOpacity={0.8}
+            >
+              {isBioLoading ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <View style={styles.biometricBtnContent}>
+                  <FingerprintIcon size={18} color="#FFFFFF" />
+                  <Text style={styles.biometricBtnText}>
+                    {hasPasswordlessDevice
+                      ? 'Entrar sem Senha (Biometria)'
+                      : 'Entrar com Biometria'}
+                  </Text>
+                </View>
+              )}
+            </TouchableOpacity>
 
-          {/* Formulario de Login com Senha */}
-          <View style={styles.formGroup}>
-            <Text style={styles.label}>USUÁRIO OU E-MAIL</Text>
-            <TextInput
-              style={styles.input}
-              value={username}
-              onChangeText={setUsername}
-              placeholder="ex: seu.usuario ou nome@empresa.com"
-              placeholderTextColor="#5F6368"
-              autoCapitalize="none"
-            />
+            {hasPasswordlessDevice && passwordlessIdentifier ? (
+              <Text style={styles.passwordlessHint}>
+                Challenge-Response HMAC-SHA256 ativo para {passwordlessIdentifier}
+              </Text>
+            ) : null}
+
+            <View style={styles.dividerRow}>
+              <View style={styles.dividerLine} />
+              <Text style={styles.dividerText}>OU ENTRE COM SENHA</Text>
+              <View style={styles.dividerLine} />
+            </View>
+
+            <View style={styles.formGroup}>
+              <Text style={styles.label}>USUARIO OU E-MAIL</Text>
+              <TextInput
+                style={styles.input}
+                value={username}
+                onChangeText={setUsername}
+                placeholder="ex: seu.usuario ou nome@empresa.com"
+                placeholderTextColor="#5F6368"
+                autoCapitalize="none"
+              />
+            </View>
+
+            <View style={styles.formGroup}>
+              <Text style={styles.label}>SENHA</Text>
+              <TextInput
+                style={styles.input}
+                value={password}
+                onChangeText={setPassword}
+                placeholder="Senha da sua conta"
+                placeholderTextColor="#5F6368"
+                secureTextEntry
+              />
+            </View>
+
+            <TouchableOpacity
+              style={[styles.loginBtn, isLoading && styles.loginBtnDisabled]}
+              onPress={handlePasswordLogin}
+              disabled={isLoading}
+              activeOpacity={0.8}
+            >
+              {isLoading ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <Text style={styles.loginBtnText}>Entrar</Text>
+              )}
+            </TouchableOpacity>
           </View>
-
-          <View style={styles.formGroup}>
-            <Text style={styles.label}>SENHA</Text>
-            <TextInput
-              style={styles.input}
-              value={password}
-              onChangeText={setPassword}
-              placeholder="Senha da sua conta"
-              placeholderTextColor="#5F6368"
-              secureTextEntry
-            />
-          </View>
-
-          <TouchableOpacity
-            style={[styles.loginBtn, isLoading && styles.loginBtnDisabled]}
-            onPress={handlePasswordLogin}
-            disabled={isLoading}
-            activeOpacity={0.8}
-          >
-            {isLoading ? (
-              <ActivityIndicator size="small" color="#FFFFFF" />
-            ) : (
-              <Text style={styles.loginBtnText}>Entrar</Text>
-            )}
-          </TouchableOpacity>
-        </View>
+        )}
 
         {/* Rodape Limpo com Link Sutil */}
-        <TouchableOpacity
-          style={styles.registerLink}
-          onPress={() => navigation.navigate('Register')}
-          activeOpacity={0.7}
-        >
-          <Text style={styles.registerLinkText}>Criar nova conta</Text>
-        </TouchableOpacity>
+        {!pending2faToken && (
+          <TouchableOpacity
+            style={styles.registerLink}
+            onPress={() => navigation.navigate('Register')}
+            activeOpacity={0.7}
+          >
+            <Text style={styles.registerLinkText}>Criar nova conta</Text>
+          </TouchableOpacity>
+        )}
       </ScrollView>
     </SafeAreaView>
   );
@@ -238,22 +386,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
   },
-  biometricIconBadge: {
-    backgroundColor: '#1557B0',
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 4,
-  },
-  biometricIconText: {
-    color: '#FFFFFF',
-    fontSize: 9,
-    fontWeight: '800',
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-  },
   biometricBtnText: {
     color: '#FFFFFF',
     fontSize: 13,
     fontWeight: '700',
+  },
+  passwordlessHint: {
+    color: '#81C995',
+    fontSize: 10.5,
+    textAlign: 'center',
+    marginTop: 8,
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
   },
   dividerRow: {
     flexDirection: 'row',
@@ -294,6 +437,13 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
   },
+  otpInput: {
+    fontSize: 18,
+    fontWeight: '800',
+    letterSpacing: 4,
+    textAlign: 'center',
+    paddingVertical: 12,
+  },
   loginBtn: {
     backgroundColor: '#282E38',
     borderWidth: 1,
@@ -310,6 +460,44 @@ const styles = StyleSheet.create({
     color: '#E8EAED',
     fontSize: 12,
     fontWeight: '700',
+  },
+  twoFaHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 12,
+  },
+  twoFaTitle: {
+    color: '#E8EAED',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  twoFaSub: {
+    color: '#93C5FD',
+    fontSize: 11,
+    marginTop: 2,
+  },
+  twoFaHelper: {
+    color: '#9AA0A6',
+    fontSize: 12,
+    lineHeight: 17,
+    marginBottom: 14,
+  },
+  twoFaFooterRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 14,
+  },
+  twoFaToggleLink: {
+    color: '#93C5FD',
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  twoFaCancelLink: {
+    color: '#9AA0A6',
+    fontSize: 11.5,
+    fontWeight: '600',
   },
   registerLink: {
     marginTop: 24,

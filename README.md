@@ -100,16 +100,21 @@ Todas as rotas abaixo exigem `Authorization: Bearer <accessToken>` e retornam `x
 | `GET /api/audit/sla-summary` | Consolida SLA %, total de recursos, incidentes criticos (24h) e acoes operacionais |
 | `POST /api/audit/export-event` | Registra evento `EXPORT_REPORT` (`PDF` ou `CSV`) na trilha de auditoria |
 | `GET /api/observability/health` | Telemetria interna do BFF: status do PostgreSQL, taxa de sucesso, latencia media/p50/p95 e ultimo `trace_id` |
+| `GET /api/auth/security-status` | Retorna status de Passwordless, 2FA (TOTP), dispositivos registrados e backup codes restantes |
+| `POST /api/auth/passwordless/enroll` / `DELETE /enroll/:deviceId` | Registra ou revoga dispositivo biometrico (segredo cifrado AES-256-GCM em `biometric_devices`) |
+| `POST /api/auth/passwordless/challenge` / `verify` | Fluxo Challenge-Response HMAC-SHA256 com `nonce` de uso unico (2 min, anti-replay) |
+| `POST /api/auth/2fa/setup` / `verify-setup` / `disable` | Configura TOTP RFC 6238 (QR Code + Base32 + 6 backup codes `XXXX-XXXX`) ou desativa 2FA |
+| `POST /api/auth/2fa/validate-login` | Conclui login (senha ou passwordless) validando `tempToken` (`scope=2fa_pending`) + TOTP ou backup code |
 
 ---
 
 ## Atualizacao do PostgreSQL e Deploy na VM OCI
 
-Ao iniciar o BFF (`index.js`), a funcao `initDatabase()` cria automaticamente (`CREATE TABLE IF NOT EXISTS`) as quatro novas tabelas da Sprint 3 (`audit_logs`, `alert_rules`, `alert_events` e `device_tokens`) sem afetar usuarios ou contas ja cadastrados:
+Ao iniciar o BFF (`index.js`), a funcao `initDatabase()` aplica automaticamente (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` e `CREATE TABLE IF NOT EXISTS`) as tabelas da Sprint 3 (`audit_logs`, `alert_rules`, `alert_events`, `device_tokens`, `biometric_devices` e `auth_challenges`) e colunas TOTP/Passwordless em `master_users`:
 
 ```bash
 cd ~/cloudwatch-bff
-git pull origin main # ou sincronize index.js, ociClient.js, awsService.js, gcpService.js, fcmDispatcher.js e package.json
+# Sincronize package.json, index.js, ociClient.js, awsService.js, gcpService.js, fcmDispatcher.js e totpService.js
 npm install --omit=dev
 pm2 restart cloudwatch-api
 ```
