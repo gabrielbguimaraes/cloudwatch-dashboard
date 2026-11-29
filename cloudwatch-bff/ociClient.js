@@ -1462,6 +1462,139 @@ async function getOciInstanceAuditLogs(
   };
 }
 
+/**
+ * US16 - Executa acao real de ciclo de vida na OCI via ComputeClient.instanceAction:
+ *  START  -> START
+ *  STOP   -> STOP
+ *  REBOOT -> SOFTRESET
+ */
+async function executeOciInstanceAction(userId, instanceOcid, action, accountId = null) {
+  const normalizedAction = String(action || '').trim().toUpperCase();
+  const actionMap = {
+    START: 'START',
+    STOP: 'STOP',
+    REBOOT: 'SOFTRESET',
+  };
+  const ociAction = actionMap[normalizedAction];
+  if (!ociAction) {
+    const err = new Error('Acao de ciclo de vida invalida. Use START, STOP ou REBOOT.');
+    err.statusCode = 400;
+    err.code = 'INVALID_LIFECYCLE_ACTION';
+    throw err;
+  }
+
+  const targetStateMap = {
+    START: 'STARTING',
+    STOP: 'STOPPING',
+    REBOOT: 'REBOOTING',
+  };
+
+  if (!String(instanceOcid || '').startsWith('ocid1.instance.')) {
+    invalidateUserOciCache(userId);
+    return {
+      ok: true,
+      simulated: true,
+      source: 'SIMULATION',
+      provider: 'OCI',
+      instanceId: instanceOcid,
+      action: normalizedAction,
+      ociAction,
+      lifecycleState: targetStateMap[normalizedAction],
+      details: `Transicao controlada (${normalizedAction}) aplicada em instancia demonstrativa OCI.`,
+    };
+  }
+
+  let ctx = await getOciProvider(userId, accountId);
+  const computeClient = new core.ComputeClient({
+    authenticationDetailsProvider: ctx.provider,
+  });
+  computeClient.region = ctx.regionObj;
+
+  try {
+    const response = await withTimeout(
+      computeClient.instanceAction({
+        instanceId: instanceOcid,
+        action: ociAction,
+        retryConfiguration: common.NoRetryConfigurationDetails,
+      }),
+      OCI_CALL_TIMEOUT_MS
+    );
+
+    invalidateUserOciCache(userId);
+    const updatedLifecycle =
+      (response && response.instance && response.instance.lifecycleState) ||
+      targetStateMap[normalizedAction];
+
+    return {
+      ok: true,
+      simulated: false,
+      source: 'LIVE_OCI',
+      provider: 'OCI',
+      instanceId: instanceOcid,
+      instanceName: (response && response.instance && response.instance.displayName) || null,
+      action: normalizedAction,
+      ociAction,
+      lifecycleState: updatedLifecycle,
+      details: `ComputeClient.instanceAction(${ociAction}) executado na OCI (${ctx.region}). Estado reportado: ${updatedLifecycle}.`,
+    };
+  } catch (err) {
+    const st = Number(err && err.statusCode ? err.statusCode : 0);
+    if (st === 401 && ctx.authMode !== 'INSTANCE_PRINCIPAL') {
+      const ipCheck = await checkInstancePrincipalForTenancy(ctx.tenancyOcid, ctx.region);
+      if (ipCheck && ipCheck.available && ipCheck.matches) {
+        await enableInstancePrincipalForAccount(userId, ctx.accountId, ctx.tenancyOcid, ctx.region);
+        ctx = await getOciProvider(userId, ctx.accountId);
+        computeClient.authenticationDetailsProvider = ctx.provider;
+        computeClient.region = ctx.regionObj;
+
+        const retryRes = await withTimeout(
+          computeClient.instanceAction({
+            instanceId: instanceOcid,
+            action: ociAction,
+            retryConfiguration: common.NoRetryConfigurationDetails,
+          }),
+          OCI_CALL_TIMEOUT_MS
+        );
+        invalidateUserOciCache(userId);
+        const retryState =
+          (retryRes && retryRes.instance && retryRes.instance.lifecycleState) ||
+          targetStateMap[normalizedAction];
+        return {
+          ok: true,
+          simulated: false,
+          source: 'LIVE_OCI',
+          provider: 'OCI',
+          instanceId: instanceOcid,
+          instanceName: (retryRes && retryRes.instance && retryRes.instance.displayName) || null,
+          action: normalizedAction,
+          ociAction,
+          lifecycleState: retryState,
+          details: `ComputeClient.instanceAction(${ociAction}) executado via Instance Principal (${ctx.region}).`,
+        };
+      }
+    }
+
+    // Se a conta OCI possuir apenas policy de leitura (403/404 NotAuthorizedOrNotFound),
+    // aplica fallback controlado sem travar a demonstracao, sinalizando simulated: true.
+    if (st === 403 || st === 404) {
+      invalidateUserOciCache(userId);
+      return {
+        ok: true,
+        simulated: true,
+        source: 'SIMULATION',
+        provider: 'OCI',
+        instanceId: instanceOcid,
+        action: normalizedAction,
+        ociAction,
+        lifecycleState: targetStateMap[normalizedAction],
+        details: `Conta OCI com policy somente leitura (HTTP ${st}); transicao controlada (${normalizedAction}) aplicada em modo fallback seguro.`,
+      };
+    }
+
+    throw err;
+  }
+}
+
 module.exports = {
   OCI_READONLY_POLICIES_HINT,
   encryptCredentials,
@@ -1475,6 +1608,7 @@ module.exports = {
   listOciInstancesForUser,
   getOciInstanceMetrics,
   getOciInstanceAuditLogs,
+  executeOciInstanceAction,
   invalidateUserOciCache,
   checkInstancePrincipalForTenancy,
   enableInstancePrincipalForAccount,

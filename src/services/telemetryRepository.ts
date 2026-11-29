@@ -20,6 +20,9 @@ const httpClient = {
   post<T = any>(endpoint: string, body?: any, timeoutMs?: number) {
     return apiClient.post<T>(endpoint, body, timeoutMs ? { timeoutMs } : {});
   },
+  patch<T = any>(endpoint: string, body?: any, timeoutMs?: number) {
+    return apiClient.patch<T>(endpoint, body, timeoutMs ? { timeoutMs } : {});
+  },
   delete<T = any>(endpoint: string, timeoutMs?: number) {
     return apiClient.delete<T>(endpoint, timeoutMs ? { timeoutMs } : {});
   },
@@ -27,10 +30,80 @@ const httpClient = {
 
 export type TelemetrySource =
   | 'LIVE_OCI'
+  | 'LIVE_AWS'
+  | 'LIVE_GCP'
   | 'CACHE'
   | 'LIVE_CLOUD'
   | 'LOCAL_CACHE'
   | 'SIMULATION';
+
+export type InstanceLifecycleAction = 'START' | 'STOP' | 'REBOOT';
+
+export interface AlertRuleConfig {
+  id?: number;
+  provider: 'ALL' | CloudProvider;
+  metric: 'CPU' | 'MEMORY' | 'STATUS';
+  threshold: number;
+  enabled: boolean;
+  createdAt?: string;
+}
+
+export interface AlertEventItem {
+  id: number | string;
+  provider: CloudProvider;
+  instanceId?: string | null;
+  instanceName?: string | null;
+  severity: 'CRITICAL' | 'WARNING';
+  title: string;
+  message: string;
+  acknowledged: boolean;
+  createdAt: string;
+}
+
+export interface AuditLogRecord {
+  id: number | string;
+  provider: CloudProvider;
+  instanceId?: string | null;
+  instanceName: string;
+  action: 'START' | 'STOP' | 'REBOOT' | 'PROVISION' | 'MITIGATE' | 'CONNECT_CLOUD' | 'EXPORT_REPORT' | string;
+  status: 'SUCCESS' | 'FAILED';
+  details: string;
+  traceId: string;
+  createdAt: string;
+}
+
+export interface SlaProviderSummary {
+  provider: CloudProvider;
+  totalResources: number;
+  runningResources: number;
+  criticalResources: number;
+  slaPercent: number | null;
+}
+
+export interface SlaMultiCloudSummary {
+  generatedAt: string;
+  globalSlaPercent: number;
+  totalResources: number;
+  criticalIncidents24h: number;
+  totalOperationalActions: number;
+  providers: Record<CloudProvider, SlaProviderSummary>;
+}
+
+export interface BffObservabilityHealth {
+  status: 'OPERATIONAL' | 'DEGRADED';
+  service: string;
+  version: string;
+  uptimeSeconds: number;
+  dbStatus: 'CONNECTED' | 'DEGRADED';
+  dbLatencyMs: number;
+  sampleWindowSize: number;
+  successRatePercent: number;
+  avgLatencyMs: number;
+  p50LatencyMs: number;
+  p95LatencyMs: number;
+  lastTraceId: string | null;
+  timestamp: string;
+}
 
 export interface CloudAccountConnection {
   id: string;
@@ -774,8 +847,37 @@ class TelemetryRepository {
       }
     }
 
-    // Provedores AWS e GCP rodam em modo de simulacao interativa (Faker)
+    // Provedores AWS (US14) e GCP (US15): consulta BFF real/hibrido com fallback local
     if (provider === 'AWS' || provider === 'GCP') {
+      const endpoint = provider === 'AWS' ? '/aws/instances' : '/gcp/instances';
+      const multiRes = await httpClient.get<{
+        success: boolean;
+        source?: TelemetrySource;
+        fallback?: boolean;
+        instances?: any[];
+        error?: string;
+      }>(endpoint, 10000);
+
+      if (multiRes.ok && multiRes.data?.success && Array.isArray(multiRes.data.instances)) {
+        const mappedMulti = multiRes.data.instances
+          .map(mapBffInstanceToCloudResource)
+          .map((inst: CloudResource) => this.applyStressOverrideToResource(inst));
+        const resolvedSource: TelemetrySource =
+          multiRes.data.source ||
+          (multiRes.data.fallback
+            ? 'SIMULATION'
+            : provider === 'AWS'
+              ? 'LIVE_AWS'
+              : 'LIVE_GCP');
+        return {
+          data: mappedMulti,
+          source: resolvedSource,
+          cachedAt: null,
+          cachedAtHHmm: null,
+          permissionStatus: 'OK',
+        };
+      }
+
       const allSim = this.ensureSimulatedStore();
       const filtered = allSim
         .filter((item) => item.provider === provider)
@@ -783,14 +885,18 @@ class TelemetryRepository {
           const jitter = Number(((Math.random() - 0.48) * 2.4).toFixed(1));
           const baseCpu = item.metricsSummary.cpuPercent ?? 28;
           const nextCpu = Math.max(6, Math.min(98, Number((baseCpu + jitter).toFixed(1))));
+          const isStopped = item.lifecycleState === 'STOPPED';
           const updated: CloudResource = {
             ...item,
             lastHealthCheck: new Date().toISOString(),
             metricsSummary: {
               ...item.metricsSummary,
-              cpuPercent: nextCpu,
+              cpuPercent: isStopped ? 0 : nextCpu,
+              memoryPercent: isStopped ? 0 : item.metricsSummary.memoryPercent ?? 45,
             },
-            status: evaluateHealthStatus(nextCpu, item.metricsSummary.latencyMs, false),
+            status: isStopped
+              ? 'OFFLINE'
+              : evaluateHealthStatus(nextCpu, item.metricsSummary.latencyMs, false),
           };
           return this.applyStressOverrideToResource(updated);
         });
@@ -960,14 +1066,63 @@ class TelemetryRepository {
     }
 
     const isOciInstance = instanceId.startsWith('ocid1.instance.');
+    const isAwsInstance = instanceId.startsWith('i-') || instanceId.startsWith('res-aws');
+    const isGcpInstance = instanceId.startsWith('gcp-') || instanceId.startsWith('gce-') || instanceId.startsWith('res-gcp');
     const override = this.stressOverrides.get(instanceId);
 
-    // Se houver pico de carga simulado ativo na instancia ou se for AWS/GCP, retorna serie imediata
-    if (!isOciInstance || override?.active) {
+    if (override?.active) {
       const series = this.buildFallbackTimeSeries(instanceId, window);
       return {
         data: series,
         source: isOciInstance ? 'LIVE_OCI' : 'SIMULATION',
+        cachedAt: null,
+        cachedAtHHmm: null,
+      };
+    }
+
+    if (!isOciInstance && (isAwsInstance || isGcpInstance)) {
+      const multiMetricsEndpoint = isAwsInstance
+        ? `/aws/metrics/${encodeURIComponent(instanceId)}?window=${encodeURIComponent(window)}`
+        : `/gcp/metrics/${encodeURIComponent(instanceId)}?window=${encodeURIComponent(window)}`;
+      const mRes = await httpClient.get<{
+        success: boolean;
+        source?: TelemetrySource;
+        cpu?: TimeSeriesPoint[];
+        memory?: TimeSeriesPoint[];
+        currentCpu?: number;
+        currentMemory?: number;
+        slaThreshold?: number;
+      }>(multiMetricsEndpoint, 10000);
+
+      if (mRes.ok && mRes.data?.success && Array.isArray(mRes.data.cpu) && mRes.data.cpu.length > 0) {
+        return {
+          data: {
+            cpu: mRes.data.cpu,
+            memory: mRes.data.memory || [],
+            slaThreshold: mRes.data.slaThreshold || SLA_CRITICAL_THRESHOLD,
+            currentCpu: mRes.data.currentCpu ?? mRes.data.cpu[mRes.data.cpu.length - 1].value,
+            currentMemory: mRes.data.currentMemory ?? 48.0,
+          },
+          source: mRes.data.source || 'SIMULATION',
+          cachedAt: null,
+          cachedAtHHmm: null,
+        };
+      }
+
+      const series = this.buildFallbackTimeSeries(instanceId, window);
+      return {
+        data: series,
+        source: 'SIMULATION',
+        cachedAt: null,
+        cachedAtHHmm: null,
+      };
+    }
+
+    if (!isOciInstance) {
+      const series = this.buildFallbackTimeSeries(instanceId, window);
+      return {
+        data: series,
+        source: 'SIMULATION',
         cachedAt: null,
         cachedAtHHmm: null,
       };
@@ -1561,6 +1716,297 @@ class TelemetryRepository {
         error: err?.message || 'Erro de rede ao comunicar com o gateway SSH.',
       };
     }
+  }
+
+  // ==========================================================================
+  // 9. SPRINT 3 — US16 ACOES REMOTAS DE CICLO DE VIDA (START, STOP, REBOOT)
+  // ==========================================================================
+  async executeInstanceLifecycleAction(params: {
+    provider: CloudProvider;
+    instanceId: string;
+    instanceName?: string;
+    action: InstanceLifecycleAction;
+    accountId?: string | null;
+  }): Promise<{
+    ok: boolean;
+    simulated?: boolean;
+    lifecycleState?: string;
+    traceId?: string | null;
+    message: string;
+    error?: string;
+  }> {
+    const { provider, instanceId, instanceName, action, accountId } = params;
+    const res = await httpClient.post<{
+      success: boolean;
+      simulated?: boolean;
+      lifecycleState?: string;
+      details?: string;
+      traceId?: string;
+      error?: string;
+    }>(
+      `/instances/${encodeURIComponent(provider)}/${encodeURIComponent(instanceId)}/action`,
+      {
+        action,
+        instanceName,
+        accountId: accountId || undefined,
+      },
+      15000
+    );
+
+    // Atualiza tambem store local simulada para consistencia imediata
+    const targetLocalState = action === 'STOP' ? 'STOPPED' : 'RUNNING';
+    if (this.simulatedStore) {
+      this.simulatedStore = this.simulatedStore.map((item) =>
+        item.id === instanceId || item.ocid === instanceId
+          ? {
+              ...item,
+              lifecycleState: targetLocalState as any,
+              status: targetLocalState === 'STOPPED' ? 'OFFLINE' : 'HEALTHY',
+            }
+          : item
+      );
+    }
+
+    if (res.ok && res.data?.success) {
+      const actionLabel =
+        action === 'START' ? 'Iniciar' : action === 'STOP' ? 'Parar' : 'Reiniciar';
+      return {
+        ok: true,
+        simulated: Boolean(res.data.simulated),
+        lifecycleState: res.data.lifecycleState || targetLocalState,
+        traceId: res.data.traceId || res.traceId || null,
+        message: `${actionLabel} enviado para ${instanceName || instanceId}${
+          res.data.simulated ? ' (modo controlado)' : ''
+        }`,
+      };
+    }
+
+    if (res.isNetworkError && provider !== 'OCI') {
+      return {
+        ok: true,
+        simulated: true,
+        lifecycleState: targetLocalState,
+        message: `Acao ${action} aplicada localmente em ${instanceName || instanceId}.`,
+      };
+    }
+
+    const errMsg =
+      res.data?.error || res.error || `Falha ao executar ${action} em ${instanceName || instanceId}.`;
+    return {
+      ok: false,
+      message: errMsg,
+      error: errMsg,
+    };
+  }
+
+  // ==========================================================================
+  // 10. SPRINT 3 — US17 ALERTAS INTELIGENTES E REGRAS DE LIMIAR
+  // ==========================================================================
+  async getAlerts(): Promise<{
+    ok: boolean;
+    unreadCount: number;
+    alerts: AlertEventItem[];
+    error?: string;
+  }> {
+    const res = await httpClient.get<{
+      success: boolean;
+      unreadCount?: number;
+      alerts?: AlertEventItem[];
+      error?: string;
+    }>('/alerts', 8000);
+
+    if (res.ok && res.data?.success && Array.isArray(res.data.alerts)) {
+      return {
+        ok: true,
+        unreadCount:
+          typeof res.data.unreadCount === 'number'
+            ? res.data.unreadCount
+            : res.data.alerts.filter((a) => !a.acknowledged).length,
+        alerts: res.data.alerts,
+      };
+    }
+
+    return {
+      ok: false,
+      unreadCount: 0,
+      alerts: [],
+      error: res.data?.error || res.error,
+    };
+  }
+
+  async acknowledgeAlert(alertId: number | string): Promise<boolean> {
+    const res = await httpClient.patch<{ success: boolean }>(
+      `/alerts/${encodeURIComponent(String(alertId))}/ack`,
+      {},
+      6000
+    );
+    return Boolean(res.ok && res.data?.success);
+  }
+
+  async getAlertRules(): Promise<AlertRuleConfig[]> {
+    const res = await httpClient.get<{
+      success: boolean;
+      rules?: AlertRuleConfig[];
+    }>('/alerts/rules', 8000);
+
+    if (res.ok && res.data?.success && Array.isArray(res.data.rules)) {
+      return res.data.rules;
+    }
+
+    return [
+      { provider: 'ALL', metric: 'CPU', threshold: 85, enabled: true },
+      { provider: 'ALL', metric: 'MEMORY', threshold: 85, enabled: true },
+      { provider: 'ALL', metric: 'STATUS', threshold: 1, enabled: true },
+    ];
+  }
+
+  async saveAlertRule(rule: AlertRuleConfig): Promise<{
+    ok: boolean;
+    rules?: AlertRuleConfig[];
+    error?: string;
+  }> {
+    const res = await httpClient.post<{
+      success: boolean;
+      rules?: AlertRuleConfig[];
+      error?: string;
+    }>('/alerts/rules', rule, 8000);
+
+    if (res.ok && res.data?.success) {
+      return {
+        ok: true,
+        rules: res.data.rules,
+      };
+    }
+
+    return {
+      ok: false,
+      error: res.data?.error || res.error || 'Nao foi possivel salvar a regra de alerta.',
+    };
+  }
+
+  async triggerTestCriticalAlert(params?: {
+    provider?: CloudProvider;
+    instanceName?: string;
+    instanceId?: string;
+  }): Promise<{
+    ok: boolean;
+    alert: AlertEventItem;
+    fromFallback?: boolean;
+  }> {
+    const res = await httpClient.post<{
+      success: boolean;
+      alert?: AlertEventItem;
+    }>('/alerts/test', params || {}, 8000);
+
+    if (res.ok && res.data?.success && res.data.alert) {
+      return {
+        ok: true,
+        alert: res.data.alert,
+        fromFallback: false,
+      };
+    }
+
+    const fallbackAlert: AlertEventItem = {
+      id: `local-${Date.now()}`,
+      provider: params?.provider || 'OCI',
+      instanceId: params?.instanceId || 'ocid1.instance.oc1.sa-saopaulo-1.local',
+      instanceName: params?.instanceName || 'vnic-sidebrain-prd',
+      severity: 'CRITICAL',
+      title: 'Sobrecarga Critica de CPU (92.4%) detectada',
+      message: `A instancia ${
+        params?.instanceName || 'vnic-sidebrain-prd'
+      } ultrapassou o limiar critico configurado de 85% de CPU.`,
+      acknowledged: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    return {
+      ok: true,
+      alert: fallbackAlert,
+      fromFallback: true,
+    };
+  }
+
+  // ==========================================================================
+  // 11. SPRINT 3 — US18 TRILHA DE AUDITORIA, SLA MULTI-CLOUD E OBSERVABILIDADE
+  // ==========================================================================
+  async getAuditLogs(params?: {
+    provider?: 'ALL' | CloudProvider;
+    page?: number;
+    limit?: number;
+  }): Promise<{
+    ok: boolean;
+    logs: AuditLogRecord[];
+    error?: string;
+  }> {
+    const prov = params?.provider || 'ALL';
+    const page = params?.page || 1;
+    const limit = params?.limit || 40;
+    const res = await httpClient.get<{
+      success: boolean;
+      logs?: AuditLogRecord[];
+      error?: string;
+    }>(`/audit/logs?provider=${encodeURIComponent(prov)}&page=${page}&limit=${limit}`, 8000);
+
+    if (res.ok && res.data?.success && Array.isArray(res.data.logs)) {
+      return {
+        ok: true,
+        logs: res.data.logs,
+      };
+    }
+
+    return {
+      ok: false,
+      logs: [],
+      error: res.data?.error || res.error,
+    };
+  }
+
+  async getSlaSummary(): Promise<SlaMultiCloudSummary | null> {
+    const res = await httpClient.get<SlaMultiCloudSummary & { success: boolean }>(
+      '/audit/sla-summary',
+      8000
+    );
+    if (res.ok && res.data?.success) {
+      return res.data;
+    }
+    return null;
+  }
+
+  async recordReportExport(format: 'PDF' | 'CSV', provider: CloudProvider = 'OCI'): Promise<void> {
+    await httpClient.post('/audit/export-event', { format, provider }, 6000).catch(() => {});
+  }
+
+  async getBffObservabilityHealth(): Promise<{
+    ok: boolean;
+    health: BffObservabilityHealth | null;
+    clientLatencyMs: number | null;
+    error?: string;
+  }> {
+    const started = Date.now();
+    const res = await httpClient.get<BffObservabilityHealth & { success: boolean }>(
+      '/observability/health',
+      6000
+    );
+    const clientLatencyMs = Math.max(1, Date.now() - started);
+
+    if (res.ok && res.data?.success) {
+      return {
+        ok: true,
+        health: {
+          ...res.data,
+          lastTraceId: res.data.lastTraceId || res.traceId || null,
+        },
+        clientLatencyMs,
+      };
+    }
+
+    return {
+      ok: false,
+      health: null,
+      clientLatencyMs: null,
+      error: res.data ? (res.data as any).error : res.error,
+    };
   }
 }
 

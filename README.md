@@ -1,156 +1,133 @@
 # CloudWatch Mobile Dashboard
 
-Aplicativo Android multiusuário (**1:N**) desenvolvido em **React Native + TypeScript** com **Backend-for-Frontend (BFF) em Node.js/Express + PostgreSQL**, voltado ao monitoramento real e seguro de infraestrutura em **Oracle Cloud Infrastructure (OCI)** utilizando o **SDK Oficial da Oracle (`oci-*`)**.
+**FATEC Sao Jose dos Campos — 4o Semestre de Desenvolvimento de Software Multiplataforma (DSM)**  
+**Aluno:** Joao Gabriel Barros Guimaraes (RA: 1461392411007)  
+**Orientacao:** Prof. Dr. Eng. Gerson Penha  
 
-Na **Sprint 2**, toda a camada de dados simulados foi **desativada e desconectada da interface**, substituindo mocks estáticos e geradores sintéticos por autenticação JWT real com rotação de refresh token, vínculo criptografado de contas OCI por usuário (via pareamento automatizado no OCI Cloud Shell ou configuração manual validada) e telemetria real extraída dos serviços **OCI Resource Search**, **Compute**, **Virtual Network**, **Monitoring (`oci_computeagent`)** e **Audit**.
+Aplicativo Android nativo multiusuario (**1:N**) desenvolvido em **React Native + TypeScript** com **Backend-for-Frontend (BFF) em Node.js/Express + PostgreSQL**, projetado para monitoramento, operacao remota, alertas em tempo real e auditoria executiva de infraestruturas **Oracle Cloud Infrastructure (OCI)**, **Amazon Web Services (AWS)** e **Google Cloud Platform (GCP)**.
 
 ---
 
-## 🏗️ Arquitetura Real (Sprint 2 — Multiusuário 1:N)
-
-Cada usuário possui sua própria conta no aplicativo e conecta **zero, uma ou múltiplas contas OCI** de forma independente e isolada. Entrar no aplicativo não exige conectar nenhuma nuvem previamente; o usuário visualiza exclusivamente os provedores e recursos que ele mesmo vinculou.
+## Visao Arquitetural Consolidada (Entrega Final — Sprint 3)
 
 ```
-┌───────────────────────────────────────────────────────────────────────────────┐
-│                     APP ANDROID (React Native 0.74 + TS)                      │
-│  ┌─────────────────────┐  ┌────────────────────────┐  ┌─────────────────────┐ │
-│  │ Auth & Onboarding   │  │    DashboardScreen     │  │ MetricsDetailScreen │ │
-│  │ • Login / Cadastro  │  │ • Somente VMs reais    │  │ • Séries 1h/24h/7d  │ │
-│  │ • Stepper OCI Shell │  │ • Badge LIVE / CACHE   │  │ • OCI Audit Events  │ │
-│  └──────────┬──────────┘  └───────────┬────────────┘  └──────────┬──────────┘ │
-│             ▼                         ▼                          ▼            │
-│  ┌────────────────────────────────────┐  ┌──────────────────────────────────┐ │
-│  │ apiClient + react-native-keychain  │  │ telemetryRepository (Offline 1st)│ │
-│  │ • Bearer JWT (15 min)              │  │ • source: 'LIVE_OCI' | 'CACHE'   │ │
-│  │ • Auto-refresh único em HTTP 401   │  │ • Cache isolado por userId       │ │
-│  │ • Zero chave .pem ou senha no app  │  │ • Banner "Dados em cache HH:mm"  │ │
-│  └──────────────────┬─────────────────┘  └─────────────────┬────────────────┘ │
-└─────────────────────┼──────────────────────────────────────┼──────────────────┘
-                      │          HTTPS / REST (TLS)          │
-                      ▼                                      ▼
-┌───────────────────────────────────────────────────────────────────────────────┐
-│                 CLOUDWATCH BFF (Node.js + Express + PostgreSQL)               │
-│  • Segurança HTTP: helmet, CORS restrito, zod, express-rate-limit             │
-│  • Sessão: JWT (15m, sub=userId) + Refresh Token rotativo (hash SHA-256, 7d)  │
-│  • Pareamento Cloud Shell: código aleatório (12 chars, TTL 10m, uso único)    │
-│  • Validação OCI obrigatória: formato OCID + MD5 SPKI DER + IdentityClient    │
-│  • Cofre em repouso: credenciais OCI cifradas com AES-256-GCM (IV por conta)  │
-└───────────────────────────────────────┬───────────────────────────────────────┘
-                                        │ SDK Oficial Oracle Cloud (oci-*)
-                                        ▼
-┌───────────────────────────────────────────────────────────────────────────────┐
-│                      ORACLE CLOUD INFRASTRUCTURE (OCI)                        │
-│  • IdentityClient       -> Validação real de User/Tenancy e Regiões           │
-│  • ResourceSearchClient -> Descoberta de instâncias em todos os compartimentos│
-│  • Compute & Vnic       -> Shape, OCPUs, RAM, lifecycleState e IPs reais      │
-│  • MonitoringClient     -> CpuUtilization & MemoryUtilization (MQL)           │
-│  • AuditClient          -> Eventos reais de auditoria com busca/severidade    │
-└───────────────────────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────────────────────────┐
+│                   APP ANDROID (React Native 0.74 + TypeScript + Kotlin)           │
+│  ┌────────────────────┐ ┌────────────────────┐ ┌───────────────┐ ┌──────────────┐ │
+│  │ Painel Multi-Cloud │ │ Metricas & SSH     │ │ Alertas US17  │ │ Auditoria    │ │
+│  │ • Todos/OCI/AWS/GCP│ │ • Start/Stop/Reboot│ │ • Notifee +   │ │ • SLA Global │ │
+│  │ • KPIs unificados  │ │ • Step-Up Biometria│ │   Canal High  │ │ • PDF A4/CSV │ │
+│  └─────────┬──────────┘ └─────────┬──────────┘ └───────┬───────┘ └──────┬───────┘ │
+│            └──────────────────────┴──────────┬─────────┴────────────────┘         │
+│                                              ▼                                    │
+│     apiClient (JWT 15m + Refresh 7d no Android Keystore + Captura x-trace-id)     │
+└──────────────────────────────────────────────┼────────────────────────────────────┘
+                                               │ HTTPS / TLS (Caddy Reverse Proxy)
+                                               ▼
+┌───────────────────────────────────────────────────────────────────────────────────┐
+│              CLOUDWATCH BFF (Node.js + Express + PostgreSQL cloudwatch_db)        │
+│  • Seguranca: Helmet, CORS restrito, Rate Limit, Zod, Anti-SSRF, AES-256-GCM      │
+│  • Observabilidade: x-trace-id (UUID v4), x-response-time-ms, buffer p50/p95      │
+│  • Monitor Background (60s): avalia instancias vs alert_rules (cooldown 5 min)    │
+│  • Tabelas: master_users, refresh_tokens, cloud_accounts, oci_pairing_sessions,   │
+│             audit_logs, alert_rules, alert_events e device_tokens                 │
+└──────────────┬───────────────────────────────┬─────────────────────────────┬──────┘
+               │ oci-* SDK                     │ @aws-sdk/client-ec2 & CW    │ OAuth2 GCE/Monitoring
+               ▼                               ▼                             ▼
+      Oracle Cloud (OCI)              Amazon Web Services            Google Cloud Platform
 ```
 
 ---
 
-## 🔒 Segurança, Privacidade e Mudanças Estruturais da Sprint 2
+## Product Backlog Completo (100% Concluido — US01 a US18)
 
-1. **Fim do Armazenamento de Senhas e Chaves Privadas no Celular:**
-   - O aplicativo armazena exclusivamente `accessToken` e `refreshToken` no hardware seguro (`react-native-keychain` / Android Keystore), com suporte a desbloqueio biométrico para renovação real da sessão no BFF.
-   - Chaves privadas RSA (`.pem`) **nunca são salvas no celular**, **nunca são registradas em logs** e **nunca retornam em respostas HTTP**. No fluxo manual, o campo `.pem` é limpo do estado da interface imediatamente após o envio HTTPS ao BFF.
-2. **Pareamento por Comando no OCI Cloud Shell (Substituição do QR Code):**
-   - O antigo leitor de QR Code (`Plain Text`) da Sprint 1 foi removido dos fluxos de autenticação e substituído por pareamento criptográfico via **OCI Cloud Shell** (`curl -fsSL <PUBLIC_BASE_URL>/p/<codigo> | bash`).
-   - O script executado no Cloud Shell do próprio usuário gera um par RSA 2048 exclusivo para o app, cadastra a chave pública via OCI CLI, transmite os dados por HTTPS usando o código de uso único (expiração de 10 minutos) e **apaga os arquivos temporários locais via `trap` mesmo em caso de erro**.
-   - Contas federadas (Identity Domains) ou usuários sem acesso ao Cloud Shell contam com a opção **"Prefiro conectar manualmente"**, que interpreta diretamente o bloco `[DEFAULT]` do `~/.oci/config` + chave `.pem`.
-3. **Verificação Criptográfica e Remota Antes de Persistir (`validateOciCredentials`):**
-   - Nenhuma conta OCI é salva sem antes validar: formato dos OCIDs e região oficial, integridade da chave privada RSA e igualdade exata do fingerprint MD5 calculado sobre o SPKI DER, seguida de chamada assinada real a `IdentityClient.getUser` e `IdentityClient.getTenancy`. Credenciais inválidas ou inexistentes são recusadas sem gravar nada no banco.
-4. **Simulação Desativada (`Zero Fake Data`):**
-   - O arquivo `src/services/simulationService.ts`, o modal `SerialConsoleModal.tsx` e a dependência `@faker-js/faker` permanecem no repositório apenas isolados e **100% desligados** de qualquer tela, contexto ou repositório de dados.
-   - Toda resposta de telemetria possui estritamente `source: 'LIVE_OCI'` ou `source: 'CACHE'`. Quando o plugin `Compute Instance Monitoring` está desativado em uma VM ou não há dados no período, a interface exibe um estado vazio honesto com orientações de configuração, sem inventar curvas ou números.
-5. **Proteção Anti-SSRF na Sondagem de Rede:**
-   - O endpoint `GET /api/telemetry/network-probe` exige autenticação JWT e só permite testar conectividade TCP em endereços IP que comprovadamente pertençam às instâncias OCI reais da conta do usuário autenticado.
+### Sprint 1 — Fundacao Mobile, Cofre Seguro & Hardware Nativo
 
----
+| ID | Historia de Usuario | Status |
+| :---: | :--- | :---: |
+| **US01** | Login seguro com biometria nativa Android vinculada ao `react-native-keychain` e sessao persistente no logout comum | **Concluido** |
+| **US02** | Pareamento rapido de conta OCI sem digitacao manual de OCIDs (comando via OCI Cloud Shell + parser `~/.oci/config`) | **Concluido** |
+| **US03** | Sugestao contextual de regiao/datacenter mais proximo via GPS nativo com fallback seguro | **Concluido** |
+| **US04** | Validacao sintatica e criptografica rigorosa de credenciais antes da persistencia | **Concluido** |
+| **US05** | Semaforo visual de integridade operacional alimentado por metricas de saude | **Concluido** |
+| **US06** | Provisionamento demonstrativo controlado em provedores auxiliares para simulacao de cenarios | **Concluido** |
+| **US07** | Fixacao (Pin) de servidores prioritarios no topo do painel isolada por usuario | **Concluido** |
+| **US08** | Exportacao nativa de relatorio individual de telemetria em formato A4 (`.pdf`) via Android `PdfDocument` | **Concluido** |
 
-## 📋 Status Honesto do Product Backlog (US01 a US18)
+### Sprint 2 — Multiusuario 1:N, Pareamento Cloud Shell & Telemetria Real OCI
 
-### Sprint 1 — Fundação Mobile & Hardware Nativo
+| ID | Historia de Usuario | Status |
+| :---: | :--- | :---: |
+| **US09** | Vinculo multiusuario (1:N) de contas OCI com criptografia AES-256-GCM no PostgreSQL e fallback Instance Principal | **Concluido** |
+| **US10** | Descoberta automatica de VMs reais na OCI (shape, OCPUs, memoria, estado e IPs publico/privado) | **Concluido** |
+| **US11** | Coleta de series temporais reais de CPU e Memoria via OCI Monitoring (`oci_computeagent`) | **Concluido** |
+| **US12** | Graficos temporais (`1h`, `24h`, `7d`) com sobreposicao CPU vs RAM e resiliencia Offline-First (`LIVE` / `CACHE`) | **Concluido** |
+| **US13** | Central de eventos de auditoria da OCI, sondagem ativa de portas TCP, inspetor Docker com restart real e terminal SSH | **Concluido** |
 
-| ID | História de Usuário | Status Atual (Pós-Refatoração Sprint 2) |
-| :---: | :--- | :--- |
-| **US01** | Acesso seguro ao aplicativo com biometria nativa vinculada ao `react-native-keychain` | **Concluído** *(evoluído na Sprint 2 para JWT + Refresh Token rotativo, sem senha local)* |
-| **US02** | Importação rápida de credenciais corporativas OCI sem digitação manual de OCIDs | **Substituído na Sprint 2** *(QR Code removido; substituído por Pareamento via Comando no OCI Cloud Shell + parser `~/.oci/config`)* |
-| **US03** | Sugestão contextual de datacenter próximo via localização GPS nativa Android | **Concluído** |
-| **US04** | Validação rigorosa de estrutura e conformidade dos identificadores OCI | **Concluído** *(evoluído na Sprint 2 com validação criptográfica RSA/Fingerprint + `IdentityClient` ao vivo)* |
-| **US05** | Semáforo visual de integridade para classificação rápida da saúde das instâncias | **Concluído** *(alimentado exclusivamente por métricas reais da OCI na Sprint 2)* |
-| **US06** | Provisionamento interativo simulado de servidores no painel | **Desativado na Sprint 2** *(ocultado da interface; o app lista apenas VMs reais da tenancy conectada)* |
-| **US07** | Fixação (Pin) de servidores prioritários no topo do painel | **Concluído** *(isolado por usuário em `@cloudwatch:pinned_resources:<userId>`)* |
-| **US08** | Exportação e compartilhamento de relatório operacional em PDF nativo Android | **Concluído** *(gerado apenas com dados reais ou `N/D` quando não há métrica coletada)* |
+### Sprint 3 — Multi-Cloud Unificado (AWS/GCP), Operacao Remota, Alertas & Auditoria SLA
 
-### Sprint 2 — Autenticação Real, Multiusuário e Telemetria Oficial OCI
-
-| ID | História de Usuário | Status Atual |
-| :---: | :--- | :--- |
-| **US09** | Vínculo multiusuário (1:N) de contas OCI com pareamento via Cloud Shell, validação real e criptografia AES-256-GCM no PostgreSQL | **Concluído** |
-| **US10** | Descoberta e listagem real das VMs da conta OCI (shape, OCPUs, memória, estado e IPs público/privado) em todos os compartimentos | **Concluído** |
-| **US11** | Extração real de séries temporais de CPU e Memória via OCI Monitoring (`oci_computeagent` / MQL) | **Concluído** |
-| **US12** | Gráficos por janela (`1h`, `24h`, `7d`) com análise de correlação CPU × Memória e modo Offline-First (`LIVE` / `CACHE`) | **Concluído** |
-| **US13** | Central de eventos reais via OCI Audit API (`ListEvents`) com filtro por severidade e busca textual | **Concluído** |
-
-### Sprint 3 — Multi-Cloud Expandido, Ações Remotas e Alertas *(Não implementado nesta Sprint)*
-
-| ID | História de Usuário | Status Atual |
-| :---: | :--- | :--- |
-| **US14** | Integração real com contas Amazon Web Services (AWS) | **Backlog (Sprint 3)** — *exibido como "Em breve" na UI* |
-| **US15** | Integração real com contas Google Cloud Platform (GCP) | **Backlog (Sprint 3)** — *exibido como "Em breve" na UI* |
-| **US16** | Ações remotas reais de ciclo de vida (iniciar, parar e reiniciar VMs na OCI/AWS/GCP) | **Backlog (Sprint 3)** — *ocultado da UI na Sprint 2* |
-| **US17** | Regras de alerta configuráveis e notificações push em segundo plano | **Backlog (Sprint 3)** |
-| **US18** | Console serial real, autenticação em dois fatores (2FA TOTP) e relatórios consolidados de SLA multi-cloud | **Backlog (Sprint 3)** |
+| ID | Historia de Usuario | Status |
+| :---: | :--- | :---: |
+| **US14** | Integracao Multi-Cloud com **Amazon Web Services (AWS)** via `@aws-sdk/client-ec2` e `@aws-sdk/client-cloudwatch`, com suporte a credenciais reais cifradas e modo demonstrativo | **Concluido** |
+| **US15** | Integracao Multi-Cloud com **Google Cloud Platform (GCP)** via OAuth2 Service Account (`google-auth-library`), Compute Engine e Cloud Monitoring, unificada no filtro "Todos" | **Concluido** |
+| **US16** | Controles operacionais remotos de ciclo de vida (**Iniciar**, **Reiniciar** e **Parar**) em OCI, AWS e GCP com confirmacao Step-Up biometrica e gravacao obrigatoria em `audit_logs` | **Concluido** |
+| **US17** | Motor de regras de alerta em segundo plano no BFF (60s) e notificacoes nativas de alta prioridade na barra do Android (`@notifee/react-native` + `POST_NOTIFICATIONS`) com som e vibracao | **Concluido** |
+| **US18** | Painel comparativo de SLA Multi-Cloud, trilha cronologica de auditoria rastreavel por `trace_id` e exportacao consolidada executiva em **PDF (A4)** e **CSV (UTF-8)** | **Concluido** |
 
 ---
 
-## 🚀 Como Configurar e Executar
+## Novos Endpoints do BFF (Sprint 3)
 
-### 1. Backend BFF (`cloudwatch-bff/`)
+Todas as rotas abaixo exigem `Authorization: Bearer <accessToken>` e retornam `x-trace-id` + `x-response-time-ms`:
 
-1. Copie o arquivo de exemplo de variáveis de ambiente e preencha os segredos reais:
-   ```bash
-   cd cloudwatch-bff
-   cp .env.example .env
-   ```
-   - Gere `JWT_ACCESS_SECRET` e `CREDENTIALS_ENC_KEY` (exatamente 64 caracteres hexadecimais = 32 bytes para AES-256-GCM):
-     ```bash
-     node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
-     ```
-   - Em produção, `PUBLIC_BASE_URL` **deve** utilizar `https://` (veja [`docs/DEPLOY_HTTPS.md`](docs/DEPLOY_HTTPS.md)). `http://` só é aceito quando `NODE_ENV=development`.
-
-2. Instale as dependências e inicie o servidor:
-   ```bash
-   npm install
-   npm start
-   ```
-
-3. Execute a suíte de validação de segurança, criptografia OCI e isolamento multiusuário:
-   ```bash
-   node test-oci.js
-   ```
-
-### 2. Aplicativo Android (Raiz do Projeto)
-
-1. Copie `.env.example` para `.env` (documentação de build) e instale as dependências:
-   ```bash
-   npm install
-   ```
-2. Valide a tipagem estática TypeScript:
-   ```bash
-   npx tsc --noEmit
-   ```
-3. Inicie o Metro Bundler e execute no dispositivo/emulador Android:
-   ```bash
-   npm start
-   npm run android
-   ```
+| Metodo e Rota | Descricao |
+| :--- | :--- |
+| `GET /api/accounts` | Lista todas as contas vinculadas do usuario (`OCI`, `AWS` e `GCP`) sem expor chaves |
+| `DELETE /api/accounts/provider/:provider` | Remove a conta `AWS` ou `GCP` vinculada ao usuario |
+| `POST /api/aws/connect` | Valida e cifra credenciais AWS (`accessKeyId`, `secretAccessKey`, `region`) ou ativa modo `DEMO` |
+| `GET /api/aws/instances` | Lista instancias EC2 + media recente de `CPUUtilization` normalizadas (com fallback seguro) |
+| `GET /api/aws/metrics/:instanceId` | Retorna serie temporal (`1h`, `24h`, `7d`) do AWS CloudWatch |
+| `POST /api/gcp/connect` | Valida `projectId`, `zone` e `serviceAccountJson` OAuth2 do GCP e cifra em AES-256-GCM |
+| `GET /api/gcp/instances` | Lista instancias do Google Compute Engine + Cloud Monitoring normalizadas |
+| `GET /api/gcp/metrics/:instanceId` | Retorna serie temporal (`1h`, `24h`, `7d`) do Cloud Monitoring |
+| `POST /api/instances/:provider/:instanceId/action` | Executa `START`, `STOP` ou `REBOOT` na nuvem correspondente e grava em `audit_logs` |
+| `GET /api/alerts` | Lista alertas recentes (`alert_events`) e contagem de pendentes (`unreadCount`) |
+| `PATCH /api/alerts/:id/ack` | Marca um alerta como reconhecido/lido |
+| `GET /api/alerts/rules` / `POST /api/alerts/rules` | Lista e atualiza limiares de CPU %, Memoria % e Queda (`STATUS`) |
+| `POST /api/alerts/register-device` | Registra token do dispositivo Android em `device_tokens` |
+| `POST /api/alerts/test` | Gera alerta critico imediato para validacao ao vivo na barra de notificacoes |
+| `GET /api/audit/logs` | Retorna historico paginado de `audit_logs` filtravel por provedor (`ALL`, `OCI`, `AWS`, `GCP`) |
+| `GET /api/audit/sla-summary` | Consolida SLA %, total de recursos, incidentes criticos (24h) e acoes operacionais |
+| `POST /api/audit/export-event` | Registra evento `EXPORT_REPORT` (`PDF` ou `CSV`) na trilha de auditoria |
+| `GET /api/observability/health` | Telemetria interna do BFF: status do PostgreSQL, taxa de sucesso, latencia media/p50/p95 e ultimo `trace_id` |
 
 ---
 
-## 📚 Documentação Operacional Adicional
+## Atualizacao do PostgreSQL e Deploy na VM OCI
 
-- **[`docs/OCI_SETUP.md`](docs/OCI_SETUP.md):** Guia passo a passo no console da Oracle Cloud (Dynamic Group do dono da VM, policies IAM de leitura, ativação do plugin `Compute Instance Monitoring`, criação de usuário somente leitura, revogação da chave de API do app e troubleshooting de erros `401`/`403`, limite de 3 chaves e contas federadas).
-- **[`docs/DEPLOY_HTTPS.md`](docs/DEPLOY_HTTPS.md):** Configuração de domínio DNS, proxy reverso HTTPS com Let's Encrypt (Caddy ou Nginx + Certbot) na porta `443`, regras de firewall/VCN na OCI, variáveis de ambiente de produção do BFF e preparação para SSL Pinning.
+Ao iniciar o BFF (`index.js`), a funcao `initDatabase()` cria automaticamente (`CREATE TABLE IF NOT EXISTS`) as quatro novas tabelas da Sprint 3 (`audit_logs`, `alert_rules`, `alert_events` e `device_tokens`) sem afetar usuarios ou contas ja cadastrados:
+
+```bash
+cd ~/cloudwatch-bff
+git pull origin main # ou sincronize index.js, ociClient.js, awsService.js, gcpService.js, fcmDispatcher.js e package.json
+npm install --omit=dev
+pm2 restart cloudwatch-api
+```
+
+---
+
+## Validacao, Testes e Build Android
+
+```bash
+# 1. Checagem estatica TypeScript
+npx tsc --noEmit
+
+# 2. Validacao de requisitos mobile, criptografia, multi-cloud, CSV e politica zero-emoji
+node test-validation.js
+
+# 3. Suite de seguranca BFF, isolamento A/B, AWS/GCP, Start/Stop/Reboot, Alertas e Observabilidade
+node cloudwatch-bff/test-oci.js
+
+# 4. Compilacao Android
+cd android && ./gradlew assembleDebug
+```

@@ -19,3 +19,11 @@ buildscript {
 }
 
 apply plugin: "com.facebook.react.rootproject"
+
+allprojects {
+    repositories {
+        maven {
+            url(file("$rootDir/../node_modules/@notifee/react-native/android/libs").toURI())
+        }
+    }
+}

@@ -26,6 +26,21 @@ export interface ApiClientResponse<T = any> {
   error?: string;
   code?: string;
   isNetworkError?: boolean;
+  traceId?: string | null;
+  responseTimeMs?: number | null;
+}
+
+let lastResponseTraceId: string | null = null;
+let lastResponseLatencyMs: number | null = null;
+
+export function getLastResponseTraceInfo(): {
+  traceId: string | null;
+  responseTimeMs: number | null;
+} {
+  return {
+    traceId: lastResponseTraceId,
+    responseTimeMs: lastResponseLatencyMs,
+  };
 }
 
 export interface ApiRequestOptions extends Omit<RequestInit, 'body'> {
@@ -326,6 +341,15 @@ export const apiClient = {
         };
       }
 
+      const headerTraceId = response.headers.get('x-trace-id');
+      const headerLatency = response.headers.get('x-response-time-ms');
+      if (headerTraceId) {
+        lastResponseTraceId = headerTraceId;
+      }
+      if (headerLatency && !Number.isNaN(Number(headerLatency))) {
+        lastResponseLatencyMs = Number(headerLatency);
+      }
+
       const json = await response.json().catch(() => null);
 
       if (!response.ok) {
@@ -334,6 +358,8 @@ export const apiClient = {
           status: response.status,
           data: json,
           code: json?.code,
+          traceId: headerTraceId || json?.traceId || null,
+          responseTimeMs: headerLatency ? Number(headerLatency) : null,
           error:
             json?.error ||
             json?.message ||
@@ -345,6 +371,8 @@ export const apiClient = {
         ok: true,
         status: response.status,
         data: json as T,
+        traceId: headerTraceId || (json as any)?.traceId || null,
+        responseTimeMs: headerLatency ? Number(headerLatency) : null,
       };
     } catch (err: any) {
       const errMsg = String(err?.message || '');
@@ -382,6 +410,10 @@ export const apiClient = {
 
   post<T = any>(endpoint: string, body?: any, options: Omit<ApiRequestOptions, 'method' | 'body'> = {}) {
     return apiClient.request<T>(endpoint, { ...options, method: 'POST', body });
+  },
+
+  patch<T = any>(endpoint: string, body?: any, options: Omit<ApiRequestOptions, 'method' | 'body'> = {}) {
+    return apiClient.request<T>(endpoint, { ...options, method: 'PATCH', body });
   },
 
   delete<T = any>(endpoint: string, options: Omit<ApiRequestOptions, 'method'> = {}) {

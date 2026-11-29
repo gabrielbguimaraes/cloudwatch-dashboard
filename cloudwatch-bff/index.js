@@ -39,10 +39,14 @@ const {
   listOciInstancesForUser,
   getOciInstanceMetrics,
   getOciInstanceAuditLogs,
+  executeOciInstanceAction,
   invalidateUserOciCache,
   checkInstancePrincipalForTenancy,
   enableInstancePrincipalForAccount,
 } = ociClient;
+const awsService = require('./awsService');
+const gcpService = require('./gcpService');
+const { dispatchAlertPushIfConfigured } = require('./fcmDispatcher');
 
 const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -53,8 +57,55 @@ const BIND_HOST =
 app.set('trust proxy', 1);
 
 // ============================================================================
-// 1. SEGURANCA HTTP: HELMET, CORS RESTRITO E RATE LIMITING
+// 1. SEGURANCA HTTP, OBSERVABILIDADE (X-TRACE-ID) E RATE LIMITING
 // ============================================================================
+const OBSERVABILITY_RING_SIZE = 50;
+const observabilityRing = [];
+let lastRecordedTraceId = null;
+
+function recordObservabilitySample(sample) {
+  observabilityRing.push(sample);
+  if (observabilityRing.length > OBSERVABILITY_RING_SIZE) {
+    observabilityRing.shift();
+  }
+  lastRecordedTraceId = sample.traceId;
+}
+
+app.use((req, res, next) => {
+  const incomingTrace = req.headers['x-trace-id'];
+  const traceId =
+    typeof incomingTrace === 'string' && /^[a-zA-Z0-9-]{8,64}$/.test(incomingTrace.trim())
+      ? incomingTrace.trim()
+      : crypto.randomUUID();
+  const startHr = process.hrtime.bigint();
+
+  req.traceId = traceId;
+  res.setHeader('x-trace-id', traceId);
+
+  const originalWriteHead = res.writeHead;
+  res.writeHead = function patchedWriteHead(...args) {
+    const elapsedMs = Number(process.hrtime.bigint() - startHr) / 1e6;
+    if (!res.headersSent) {
+      res.setHeader('x-response-time-ms', elapsedMs.toFixed(2));
+    }
+    return originalWriteHead.apply(this, args);
+  };
+
+  res.on('finish', () => {
+    const elapsedMs = Number(process.hrtime.bigint() - startHr) / 1e6;
+    recordObservabilitySample({
+      traceId,
+      method: req.method,
+      path: req.originalUrl || req.url,
+      statusCode: res.statusCode,
+      durationMs: Number(elapsedMs.toFixed(2)),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  next();
+});
+
 app.use(helmet());
 
 const allowedOrigins = (process.env.CORS_ORIGINS || '')
@@ -74,13 +125,14 @@ app.use(
       }
       return callback(new Error('Origem bloqueada pela politica de CORS.'));
     },
-    methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
+    methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'X-Trace-Id'],
+    exposedHeaders: ['x-trace-id', 'x-response-time-ms'],
     credentials: true,
   })
 );
 
-app.use(express.json({ limit: '64kb' }));
+app.use(express.json({ limit: '128kb' }));
 
 const authRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -506,11 +558,102 @@ async function initDatabase() {
 
       CREATE INDEX IF NOT EXISTS idx_oci_pairing_user_id ON oci_pairing_sessions(user_id);
       CREATE INDEX IF NOT EXISTS idx_oci_pairing_code_hash ON oci_pairing_sessions(code_hash);
+
+      -- SPRINT 3: Trilha de Auditoria Multi-Cloud (US16 & US18)
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id SERIAL PRIMARY KEY,
+        user_id VARCHAR(64) NOT NULL REFERENCES master_users(id) ON DELETE CASCADE,
+        provider VARCHAR(16) NOT NULL,
+        instance_id VARCHAR(255),
+        instance_name VARCHAR(255),
+        action VARCHAR(32) NOT NULL,
+        status VARCHAR(16) NOT NULL,
+        details TEXT,
+        trace_id VARCHAR(64),
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_user_created ON audit_logs(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_user_provider ON audit_logs(user_id, provider);
+
+      -- SPRINT 3: Regras de Alerta Configuraveis (US17)
+      CREATE TABLE IF NOT EXISTS alert_rules (
+        id SERIAL PRIMARY KEY,
+        user_id VARCHAR(64) NOT NULL REFERENCES master_users(id) ON DELETE CASCADE,
+        provider VARCHAR(16) NOT NULL DEFAULT 'ALL',
+        metric VARCHAR(32) NOT NULL,
+        threshold NUMERIC NOT NULL DEFAULT 85,
+        enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_alert_rules_user ON alert_rules(user_id);
+
+      -- SPRINT 3: Historico de Eventos de Alerta (US17)
+      CREATE TABLE IF NOT EXISTS alert_events (
+        id SERIAL PRIMARY KEY,
+        user_id VARCHAR(64) NOT NULL REFERENCES master_users(id) ON DELETE CASCADE,
+        provider VARCHAR(16) NOT NULL,
+        instance_id VARCHAR(255),
+        instance_name VARCHAR(255),
+        severity VARCHAR(16) NOT NULL,
+        title VARCHAR(255) NOT NULL,
+        message TEXT NOT NULL,
+        acknowledged BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_alert_events_user_created ON alert_events(user_id, created_at DESC);
+
+      -- SPRINT 3: Tokens de Dispositivo para Push / FCM (US17)
+      CREATE TABLE IF NOT EXISTS device_tokens (
+        id SERIAL PRIMARY KEY,
+        user_id VARCHAR(64) NOT NULL REFERENCES master_users(id) ON DELETE CASCADE,
+        token TEXT NOT NULL,
+        platform VARCHAR(32) NOT NULL DEFAULT 'android',
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        UNIQUE (user_id, token)
+      );
+      CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON device_tokens(user_id);
     `);
 
-    console.log('[PostgreSQL] Schema sincronizado com sucesso.');
+    console.log('[PostgreSQL] Schema sincronizado com sucesso (Sprints 1, 2 e 3).');
   } catch (err) {
     console.warn('[PostgreSQL] Aviso ao inicializar schema:', err.message);
+  }
+}
+
+async function recordAuditLog({
+  userId,
+  provider = 'OCI',
+  instanceId = null,
+  instanceName = null,
+  action,
+  status = 'SUCCESS',
+  details = '',
+  traceId = null,
+}) {
+  if (!userId || !action) return null;
+  try {
+    const cleanProvider = String(provider || 'OCI').toUpperCase();
+    const res = await pool.query(
+      `INSERT INTO audit_logs (
+         user_id, provider, instance_id, instance_name, action, status, details, trace_id, created_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+       RETURNING id, user_id, provider, instance_id, instance_name, action, status, details, trace_id, created_at;`,
+      [
+        String(userId),
+        ['OCI', 'AWS', 'GCP'].includes(cleanProvider) ? cleanProvider : 'OCI',
+        instanceId ? String(instanceId).slice(0, 255) : null,
+        instanceName ? String(instanceName).slice(0, 255) : null,
+        String(action).slice(0, 32),
+        status === 'FAILED' ? 'FAILED' : 'SUCCESS',
+        details ? String(details) : '',
+        traceId || lastRecordedTraceId || crypto.randomUUID(),
+      ]
+    );
+    return res.rows[0] || null;
+  } catch (err) {
+    console.warn('[BFF Audit] Falha ao gravar audit_logs:', err.message);
+    return null;
   }
 }
 
@@ -519,11 +662,12 @@ const dbReadyPromise = initDatabase();
 // ============================================================================
 // 6. HEALTH CHECK PUBLICO (/health e /api/health)
 // ============================================================================
-const handleHealthCheck = (_req, res) => {
+const handleHealthCheck = (req, res) => {
   res.json({
     status: 'HEALTHY',
     service: 'cloudwatch-api',
-    version: '2.3.0-sprint2-oci-sdk',
+    version: '3.0.0-sprint3-multicloud',
+    traceId: req.traceId || null,
     timestamp: new Date().toISOString(),
   });
 };
@@ -903,6 +1047,15 @@ async function persistValidatedOciAccount(userId, validation, passphrase) {
   }
 
   invalidateUserOciCache(userId);
+  await recordAuditLog({
+    userId,
+    provider: 'OCI',
+    instanceId: savedRow.id,
+    instanceName: validation.tenancyName || validation.tenancyOcid,
+    action: 'CONNECT_CLOUD',
+    status: 'SUCCESS',
+    details: `Conta OCI vinculada e validada na regiao ${validation.region}.`,
+  });
   return serializeAccountRow(savedRow);
 }
 
@@ -1880,17 +2033,89 @@ app.get('/api/oci/accounts', requireAuth, async (req, res) => {
       [req.user.id]
     );
 
+    const allSerialized = result.rows.map(serializeAccountRow);
+    const ociOnly = allSerialized.filter((acc) => acc.provider === 'OCI');
+
     return res.json({
       success: true,
       source: 'LIVE_OCI',
       isOwner: isOwnerUsername(req.user.username),
-      accounts: result.rows.map(serializeAccountRow),
+      accounts: ociOnly,
+      allAccounts: allSerialized,
     });
   } catch (err) {
     console.error('[BFF OCI Accounts] Erro em GET /api/oci/accounts:', err.message);
     return res.status(500).json({
       success: false,
       error: 'Falha ao carregar contas conectadas.',
+    });
+  }
+});
+
+/**
+ * GET /api/accounts (requireAuth)
+ * Retorna todas as contas conectadas (OCI, AWS e GCP) do usuario autenticado.
+ */
+app.get('/api/accounts', requireAuth, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT id, provider, auth_mode, account_identifier, tenancy_name,
+              region, subscribed_regions, permission_status, biometrics_enabled, created_at
+       FROM cloud_accounts
+       WHERE master_user_id = $1
+       ORDER BY created_at DESC;`,
+      [req.user.id]
+    );
+    const allAccounts = result.rows.map(serializeAccountRow);
+    return res.json({
+      success: true,
+      isOwner: isOwnerUsername(req.user.username),
+      accounts: allAccounts,
+      ociAccounts: allAccounts.filter((a) => a.provider === 'OCI'),
+      awsAccount: allAccounts.find((a) => a.provider === 'AWS') || null,
+      gcpAccount: allAccounts.find((a) => a.provider === 'GCP') || null,
+    });
+  } catch (err) {
+    console.error('[BFF Accounts] Erro em GET /api/accounts:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao carregar contas multi-cloud.',
+    });
+  }
+});
+
+/**
+ * DELETE /api/accounts/provider/:provider (requireAuth)
+ * Desconecta provedor AWS ou GCP do usuario autenticado.
+ */
+app.delete('/api/accounts/provider/:provider', requireAuth, async (req, res) => {
+  const provider = String(req.params.provider || '').trim().toUpperCase();
+  if (!['OCI', 'AWS', 'GCP'].includes(provider)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Provedor invalido.',
+    });
+  }
+
+  try {
+    const delRes = await pool.query(
+      `DELETE FROM cloud_accounts
+       WHERE master_user_id = $1 AND provider = $2
+       RETURNING id;`,
+      [req.user.id, provider]
+    );
+    if (provider === 'OCI') {
+      invalidateUserOciCache(req.user.id);
+    }
+    return res.json({
+      success: true,
+      provider,
+      deletedCount: delRes.rows.length,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao remover conexao de nuvem.',
     });
   }
 });
@@ -2511,9 +2736,20 @@ app.post('/api/telemetry/containers/:name/restart', requireAuth, async (req, res
  * POST /api/telemetry/mitigate/:instanceId (e POST /api/telemetry/mitigate)
  * Registra mitigacao automatica de Causa Raiz (Root-Cause Analyzer) e limpa cache de telemetria.
  */
-const handleMitigateRootCause = (req, res) => {
+const handleMitigateRootCause = async (req, res) => {
   const instanceId = String(req.params.instanceId || req.body?.instanceId || 'host-vm').trim();
+  const provider = String(req.body?.provider || 'OCI').toUpperCase();
   invalidateUserOciCache(req.user.id);
+  await recordAuditLog({
+    userId: req.user.id,
+    provider: ['OCI', 'AWS', 'GCP'].includes(provider) ? provider : 'OCI',
+    instanceId,
+    instanceName: req.body?.instanceName || instanceId,
+    action: 'MITIGATE',
+    status: 'SUCCESS',
+    details: 'Mitigacao automatica de causa raiz concluida.',
+    traceId: req.traceId,
+  });
   return res.json({
     success: true,
     source: 'LIVE_OCI',
@@ -2618,6 +2854,896 @@ app.post('/api/telemetry/ssh-exec', requireAuth, (req, res) => {
       exitCode: 0,
       stdout: (stdout || stderr || 'OK').trimEnd(),
     });
+  });
+});
+
+// ============================================================================
+// 11. SPRINT 3 — US14 (AWS) & US15 (GCP) MULTI-CLOUD UNIFICADO
+// ============================================================================
+app.post('/api/aws/connect', requireAuth, async (req, res) => {
+  try {
+    const saved = await awsService.saveAwsAccountForUser(req.user.id, req.body || {});
+    await recordAuditLog({
+      userId: req.user.id,
+      provider: 'AWS',
+      instanceId: saved.account.id,
+      instanceName: saved.account.tenancy_name || `AWS (${saved.region})`,
+      action: 'CONNECT_CLOUD',
+      status: 'SUCCESS',
+      details: `Conta AWS conectada na regiao ${saved.region} (modo ${saved.mode}).`,
+      traceId: req.traceId,
+    });
+
+    return res.json({
+      success: true,
+      mode: saved.mode,
+      account: serializeAccountRow(saved.account),
+    });
+  } catch (err) {
+    await recordAuditLog({
+      userId: req.user.id,
+      provider: 'AWS',
+      action: 'CONNECT_CLOUD',
+      status: 'FAILED',
+      details: err.message || 'Falha na validacao AWS.',
+      traceId: req.traceId,
+    });
+    return res.status(err.statusCode || 400).json({
+      success: false,
+      code: err.code || 'AWS_CONNECT_ERROR',
+      error: err.message || 'Nao foi possivel conectar a conta AWS.',
+    });
+  }
+});
+
+app.get('/api/aws/instances', requireAuth, async (req, res) => {
+  try {
+    const result = await awsService.listAwsInstancesForUser(req.user.id);
+    return res.json({
+      success: true,
+      ...result,
+    });
+  } catch (err) {
+    if (err.code === 'NO_AWS_ACCOUNT') {
+      return res.status(404).json({
+        success: false,
+        code: 'NO_AWS_ACCOUNT',
+        error: err.message,
+        instances: [],
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      error: err.message || 'Falha ao listar instancias AWS EC2.',
+      instances: [],
+    });
+  }
+});
+
+app.get('/api/aws/metrics/:instanceId', requireAuth, async (req, res) => {
+  const instanceId = String(req.params.instanceId || '').trim();
+  const parsedQuery = metricsQuerySchema.safeParse(req.query);
+  const windowStr = parsedQuery.success ? parsedQuery.data.window : '24h';
+
+  try {
+    const result = await awsService.getAwsInstanceMetrics(req.user.id, instanceId, windowStr);
+    return res.json({
+      success: true,
+      ...result,
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      success: false,
+      code: err.code || 'AWS_METRICS_ERROR',
+      error: err.message || 'Falha ao obter metricas CloudWatch da AWS.',
+    });
+  }
+});
+
+app.post('/api/gcp/connect', requireAuth, async (req, res) => {
+  try {
+    const saved = await gcpService.saveGcpAccountForUser(req.user.id, req.body || {});
+    await recordAuditLog({
+      userId: req.user.id,
+      provider: 'GCP',
+      instanceId: saved.account.id,
+      instanceName: `${saved.projectId} (${saved.zone})`,
+      action: 'CONNECT_CLOUD',
+      status: 'SUCCESS',
+      details: `Projeto GCP ${saved.projectId} vinculado na zona ${saved.zone} (modo ${saved.mode}).`,
+      traceId: req.traceId,
+    });
+
+    return res.json({
+      success: true,
+      mode: saved.mode,
+      account: serializeAccountRow(saved.account),
+    });
+  } catch (err) {
+    await recordAuditLog({
+      userId: req.user.id,
+      provider: 'GCP',
+      action: 'CONNECT_CLOUD',
+      status: 'FAILED',
+      details: err.message || 'Falha na validacao GCP.',
+      traceId: req.traceId,
+    });
+    return res.status(err.statusCode || 400).json({
+      success: false,
+      code: err.code || 'GCP_CONNECT_ERROR',
+      error: err.message || 'Nao foi possivel conectar o projeto Google Cloud.',
+    });
+  }
+});
+
+app.get('/api/gcp/instances', requireAuth, async (req, res) => {
+  try {
+    const result = await gcpService.listGcpInstancesForUser(req.user.id);
+    return res.json({
+      success: true,
+      ...result,
+    });
+  } catch (err) {
+    if (err.code === 'NO_GCP_ACCOUNT') {
+      return res.status(404).json({
+        success: false,
+        code: 'NO_GCP_ACCOUNT',
+        error: err.message,
+        instances: [],
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      error: err.message || 'Falha ao listar instancias Google Compute Engine.',
+      instances: [],
+    });
+  }
+});
+
+app.get('/api/gcp/metrics/:instanceId', requireAuth, async (req, res) => {
+  const instanceId = String(req.params.instanceId || '').trim();
+  const parsedQuery = metricsQuerySchema.safeParse(req.query);
+  const windowStr = parsedQuery.success ? parsedQuery.data.window : '24h';
+
+  try {
+    const result = await gcpService.getGcpInstanceMetrics(req.user.id, instanceId, windowStr);
+    return res.json({
+      success: true,
+      ...result,
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      success: false,
+      code: err.code || 'GCP_METRICS_ERROR',
+      error: err.message || 'Falha ao obter metricas Cloud Monitoring do GCP.',
+    });
+  }
+});
+
+// ============================================================================
+// 12. SPRINT 3 — US16 ACOES REMOTAS DE CICLO DE VIDA (START, STOP, REBOOT)
+// ============================================================================
+const lifecycleActionBodySchema = z.object({
+  action: z.enum(['START', 'STOP', 'REBOOT']),
+  instanceName: z.string().trim().max(255).optional(),
+  accountId: z.string().trim().max(128).optional(),
+});
+
+async function handleInstanceLifecycleAction(req, res) {
+  const provider = String(req.params.provider || 'OCI').trim().toUpperCase();
+  const instanceId = String(req.params.instanceId || '').trim();
+
+  if (!['OCI', 'AWS', 'GCP'].includes(provider)) {
+    return res.status(400).json({
+      success: false,
+      code: 'INVALID_PROVIDER',
+      error: 'Provedor invalido. Use OCI, AWS ou GCP.',
+    });
+  }
+
+  const parsed = lifecycleActionBodySchema.safeParse({
+    ...req.body,
+    action: req.body?.action ? String(req.body.action).trim().toUpperCase() : undefined,
+  });
+
+  if (!parsed.success || !instanceId) {
+    return res.status(400).json({
+      success: false,
+      code: 'VALIDATION_ERROR',
+      error: !instanceId ? 'Identificador da instancia obrigatorio.' : formatZodError(parsed.error),
+    });
+  }
+
+  const { action, instanceName, accountId } = parsed.data;
+
+  try {
+    let actionResult;
+    if (provider === 'OCI') {
+      actionResult = await executeOciInstanceAction(req.user.id, instanceId, action, accountId || null);
+    } else if (provider === 'AWS') {
+      actionResult = await awsService.executeAwsInstanceAction(req.user.id, instanceId, action);
+    } else {
+      actionResult = await gcpService.executeGcpInstanceAction(req.user.id, instanceId, action);
+    }
+
+    const resolvedName = instanceName || actionResult.instanceName || instanceId;
+    const auditRow = await recordAuditLog({
+      userId: req.user.id,
+      provider,
+      instanceId,
+      instanceName: resolvedName,
+      action,
+      status: 'SUCCESS',
+      details: actionResult.details || `Acao ${action} executada.`,
+      traceId: req.traceId,
+    });
+
+    return res.json({
+      success: true,
+      ...actionResult,
+      instanceName: resolvedName,
+      traceId: req.traceId,
+      auditLogId: auditRow ? auditRow.id : null,
+    });
+  } catch (err) {
+    const errMsg = err.message || `Falha ao executar ${action} em ${provider}.`;
+    await recordAuditLog({
+      userId: req.user.id,
+      provider,
+      instanceId,
+      instanceName: instanceName || instanceId,
+      action,
+      status: 'FAILED',
+      details: errMsg,
+      traceId: req.traceId,
+    });
+
+    return res.status(err.statusCode || 500).json({
+      success: false,
+      code: err.code || 'INSTANCE_ACTION_FAILED',
+      error: errMsg,
+      traceId: req.traceId,
+    });
+  }
+}
+
+app.post('/api/instances/:provider/:instanceId/action', requireAuth, handleInstanceLifecycleAction);
+app.post('/api/oci/instances/:instanceId/action', requireAuth, (req, res) => {
+  req.params.provider = 'OCI';
+  return handleInstanceLifecycleAction(req, res);
+});
+
+// ============================================================================
+// 13. SPRINT 3 — US17 ALERTAS INTELIGENTES, REGRAS E MONITOR EM SEGUNDO PLANO
+// ============================================================================
+const alertRuleBodySchema = z.object({
+  id: z.number().int().positive().optional(),
+  provider: z.enum(['ALL', 'OCI', 'AWS', 'GCP']).default('ALL'),
+  metric: z.enum(['CPU', 'MEMORY', 'STATUS']),
+  threshold: z.number().min(1).max(100).default(85),
+  enabled: z.boolean().default(true),
+});
+
+const deviceTokenBodySchema = z.object({
+  token: z.string().trim().min(8).max(1024),
+  platform: z.enum(['android', 'ios', 'web']).default('android'),
+});
+
+async function ensureDefaultAlertRulesForUser(userId) {
+  const existing = await pool.query(
+    'SELECT id, user_id, provider, metric, threshold, enabled, created_at FROM alert_rules WHERE user_id = $1 ORDER BY id ASC;',
+    [userId]
+  );
+  if (existing.rows.length > 0) {
+    return existing.rows;
+  }
+
+  const defaults = [
+    { provider: 'ALL', metric: 'CPU', threshold: 85, enabled: true },
+    { provider: 'ALL', metric: 'MEMORY', threshold: 85, enabled: true },
+    { provider: 'ALL', metric: 'STATUS', threshold: 1, enabled: true },
+  ];
+
+  const created = [];
+  for (const d of defaults) {
+    const ins = await pool.query(
+      `INSERT INTO alert_rules (user_id, provider, metric, threshold, enabled, created_at)
+       VALUES ($1, $2, $3, $4, $5, NOW())
+       RETURNING id, user_id, provider, metric, threshold, enabled, created_at;`,
+      [userId, d.provider, d.metric, d.threshold, d.enabled]
+    );
+    if (ins.rows[0]) created.push(ins.rows[0]);
+  }
+  return created;
+}
+
+function serializeAlertEvent(row) {
+  return {
+    id: row.id,
+    provider: row.provider,
+    instanceId: row.instance_id,
+    instanceName: row.instance_name,
+    severity: row.severity,
+    title: row.title,
+    message: row.message,
+    acknowledged: Boolean(row.acknowledged),
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+  };
+}
+
+function serializeAlertRule(row) {
+  return {
+    id: row.id,
+    provider: row.provider || 'ALL',
+    metric: row.metric,
+    threshold: Number(row.threshold),
+    enabled: Boolean(row.enabled),
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+  };
+}
+
+app.get('/api/alerts', requireAuth, async (req, res) => {
+  try {
+    const eventsRes = await pool.query(
+      `SELECT id, user_id, provider, instance_id, instance_name, severity, title, message, acknowledged, created_at
+       FROM alert_events
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT 60;`,
+      [req.user.id]
+    );
+    const events = eventsRes.rows.map(serializeAlertEvent);
+    const unreadCount = events.filter((e) => !e.acknowledged).length;
+
+    return res.json({
+      success: true,
+      unreadCount,
+      alerts: events,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao carregar alertas do usuario.',
+      unreadCount: 0,
+      alerts: [],
+    });
+  }
+});
+
+async function handleAckAlert(req, res) {
+  const alertId = parseInt(String(req.params.id || ''), 10);
+  if (Number.isNaN(alertId) || alertId <= 0) {
+    return res.status(400).json({
+      success: false,
+      error: 'Identificador de alerta invalido.',
+    });
+  }
+
+  try {
+    const upd = await pool.query(
+      `UPDATE alert_events
+       SET acknowledged = TRUE
+       WHERE id = $1 AND user_id = $2
+       RETURNING id, user_id, provider, instance_id, instance_name, severity, title, message, acknowledged, created_at;`,
+      [alertId, req.user.id]
+    );
+
+    if (upd.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        error: 'Alerta nao encontrado.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      alert: serializeAlertEvent(upd.rows[0]),
+    });
+  } catch (_err) {
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao reconhecer alerta.',
+    });
+  }
+}
+
+app.patch('/api/alerts/:id/ack', requireAuth, handleAckAlert);
+app.post('/api/alerts/:id/ack', requireAuth, handleAckAlert);
+
+app.get('/api/alerts/rules', requireAuth, async (req, res) => {
+  try {
+    const rows = await ensureDefaultAlertRulesForUser(req.user.id);
+    return res.json({
+      success: true,
+      rules: rows.map(serializeAlertRule),
+    });
+  } catch (_err) {
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao consultar regras de alerta.',
+      rules: [],
+    });
+  }
+});
+
+app.post('/api/alerts/rules', requireAuth, async (req, res) => {
+  const parsed = alertRuleBodySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      error: formatZodError(parsed.error),
+    });
+  }
+
+  const { id, provider, metric, threshold, enabled } = parsed.data;
+
+  try {
+    await ensureDefaultAlertRulesForUser(req.user.id);
+
+    let savedRow;
+    if (id) {
+      const upd = await pool.query(
+        `UPDATE alert_rules
+         SET provider = $1, metric = $2, threshold = $3, enabled = $4
+         WHERE id = $5 AND user_id = $6
+         RETURNING id, user_id, provider, metric, threshold, enabled, created_at;`,
+        [provider, metric, threshold, enabled, id, req.user.id]
+      );
+      savedRow = upd.rows[0];
+    }
+
+    if (!savedRow) {
+      const existingByMetric = await pool.query(
+        `SELECT id FROM alert_rules
+         WHERE user_id = $1 AND metric = $2 AND provider = $3
+         LIMIT 1;`,
+        [req.user.id, metric, provider]
+      );
+
+      if (existingByMetric.rows.length > 0) {
+        const upd2 = await pool.query(
+          `UPDATE alert_rules
+           SET threshold = $1, enabled = $2
+           WHERE id = $3 AND user_id = $4
+           RETURNING id, user_id, provider, metric, threshold, enabled, created_at;`,
+          [threshold, enabled, existingByMetric.rows[0].id, req.user.id]
+        );
+        savedRow = upd2.rows[0];
+      } else {
+        const ins = await pool.query(
+          `INSERT INTO alert_rules (user_id, provider, metric, threshold, enabled, created_at)
+           VALUES ($1, $2, $3, $4, $5, NOW())
+           RETURNING id, user_id, provider, metric, threshold, enabled, created_at;`,
+          [req.user.id, provider, metric, threshold, enabled]
+        );
+        savedRow = ins.rows[0];
+      }
+    }
+
+    const allRows = await pool.query(
+      'SELECT id, user_id, provider, metric, threshold, enabled, created_at FROM alert_rules WHERE user_id = $1 ORDER BY id ASC;',
+      [req.user.id]
+    );
+
+    return res.json({
+      success: true,
+      rule: serializeAlertRule(savedRow),
+      rules: allRows.rows.map(serializeAlertRule),
+    });
+  } catch (_err) {
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao salvar regra de alerta.',
+    });
+  }
+});
+
+app.post('/api/alerts/register-device', requireAuth, async (req, res) => {
+  const parsed = deviceTokenBodySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      error: formatZodError(parsed.error),
+    });
+  }
+
+  const { token, platform } = parsed.data;
+  try {
+    await pool.query(
+      `INSERT INTO device_tokens (user_id, token, platform, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (user_id, token)
+       DO UPDATE SET platform = EXCLUDED.platform, updated_at = NOW();`,
+      [req.user.id, token, platform]
+    );
+    return res.json({
+      success: true,
+      registered: true,
+    });
+  } catch (_err) {
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao registrar token do dispositivo.',
+    });
+  }
+});
+
+app.post('/api/alerts/test', requireAuth, async (req, res) => {
+  const provider = ['OCI', 'AWS', 'GCP'].includes(String(req.body?.provider || '').toUpperCase())
+    ? String(req.body.provider).toUpperCase()
+    : 'OCI';
+  const instanceName = String(req.body?.instanceName || 'vnic-sidebrain-prd').slice(0, 120);
+  const instanceId = String(req.body?.instanceId || 'ocid1.instance.oc1.sa-saopaulo-1.live').slice(
+    0,
+    200
+  );
+  const title = 'Sobrecarga Critica de CPU (92.4%) detectada';
+  const message = `A instancia ${instanceName} (${provider}) ultrapassou o limiar configurado de 85% de CPU. Verifique a carga ou execute uma acao operacional.`;
+
+  try {
+    const ins = await pool.query(
+      `INSERT INTO alert_events (
+         user_id, provider, instance_id, instance_name, severity, title, message, acknowledged, created_at
+       )
+       VALUES ($1, $2, $3, $4, 'CRITICAL', $5, $6, FALSE, NOW())
+       RETURNING id, user_id, provider, instance_id, instance_name, severity, title, message, acknowledged, created_at;`,
+      [req.user.id, provider, instanceId, instanceName, title, message]
+    );
+    const alertRow = ins.rows[0];
+    const delivery = await dispatchAlertPushIfConfigured(req.user.id, alertRow);
+
+    return res.status(201).json({
+      success: true,
+      alert: serializeAlertEvent(alertRow),
+      deliveryMode: delivery.mode,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao disparar alerta critico de teste.',
+    });
+  }
+});
+
+// Monitor em Segundo Plano (setInterval a cada 60s com cooldown de 5 min por instancia/metrica)
+const ALERT_COOLDOWN_MS = 5 * 60 * 1000;
+const alertCooldownMap = new Map();
+
+async function collectAllMonitoredInstancesForUser(userId) {
+  const accRes = await pool.query(
+    'SELECT id, provider FROM cloud_accounts WHERE master_user_id = $1;',
+    [userId]
+  );
+  const providers = new Set(accRes.rows.map((r) => r.provider));
+  const combined = [];
+
+  if (providers.has('OCI')) {
+    try {
+      const ociRes = await listOciInstancesForUser(userId, null, false);
+      for (const item of ociRes.instances || []) {
+        combined.push({ ...item, provider: 'OCI' });
+      }
+    } catch (_e) {
+      // ignora falha pontual
+    }
+  }
+
+  if (providers.has('AWS')) {
+    try {
+      const awsRes = await awsService.listAwsInstancesForUser(userId);
+      for (const item of awsRes.instances || []) {
+        combined.push({ ...item, provider: 'AWS' });
+      }
+    } catch (_e) {
+      // ignora
+    }
+  }
+
+  if (providers.has('GCP')) {
+    try {
+      const gcpRes = await gcpService.listGcpInstancesForUser(userId);
+      for (const item of gcpRes.instances || []) {
+        combined.push({ ...item, provider: 'GCP' });
+      }
+    } catch (_e) {
+      // ignora
+    }
+  }
+
+  return combined;
+}
+
+async function evaluateAlertRulesCycle() {
+  try {
+    const usersRes = await pool.query(
+      'SELECT DISTINCT user_id FROM alert_rules WHERE enabled = TRUE;'
+    );
+    for (const uRow of usersRes.rows) {
+      const userId = uRow.user_id;
+      const rulesRes = await pool.query(
+        'SELECT id, provider, metric, threshold FROM alert_rules WHERE user_id = $1 AND enabled = TRUE;',
+        [userId]
+      );
+      if (rulesRes.rows.length === 0) continue;
+
+      const instances = await collectAllMonitoredInstancesForUser(userId);
+      for (const inst of instances) {
+        const instId = inst.ocid || inst.id;
+        const instName = inst.name || inst.displayName || instId;
+        const cpuVal = Number(inst.cpuPercent ?? inst.cpu ?? 0);
+        const memVal = Number(inst.memoryPercent ?? inst.memory ?? 0);
+        const stateStr = String(inst.lifecycleState || inst.state || 'RUNNING').toUpperCase();
+
+        for (const rule of rulesRes.rows) {
+          if (rule.provider !== 'ALL' && rule.provider !== inst.provider) continue;
+
+          const cooldownKey = `${userId}:${instId}:${rule.metric}`;
+          const lastFired = alertCooldownMap.get(cooldownKey) || 0;
+          if (Date.now() - lastFired < ALERT_COOLDOWN_MS) continue;
+
+          const limitVal = Number(rule.threshold || 85);
+          let breached = false;
+          let severity = 'WARNING';
+          let title = '';
+          let message = '';
+
+          if (rule.metric === 'CPU' && cpuVal >= limitVal) {
+            breached = true;
+            severity = cpuVal >= 90 ? 'CRITICAL' : 'WARNING';
+            title = `Alerta de CPU (${cpuVal.toFixed(1)}%) em ${instName}`;
+            message = `Consumo de CPU atingiu ${cpuVal.toFixed(1)}% (limite configurado: ${limitVal}%) no provedor ${inst.provider}.`;
+          } else if (rule.metric === 'MEMORY' && memVal >= limitVal) {
+            breached = true;
+            severity = memVal >= 90 ? 'CRITICAL' : 'WARNING';
+            title = `Alerta de Memoria (${memVal.toFixed(1)}%) em ${instName}`;
+            message = `Uso de memoria RAM atingiu ${memVal.toFixed(1)}% (limite configurado: ${limitVal}%) em ${instName}.`;
+          } else if (rule.metric === 'STATUS' && stateStr === 'STOPPED') {
+            breached = true;
+            severity = 'CRITICAL';
+            title = `Instancia Parada detectada: ${instName}`;
+            message = `O recurso ${instName} (${inst.provider}) encontra-se no estado STOPPED.`;
+          }
+
+          if (breached) {
+            alertCooldownMap.set(cooldownKey, Date.now());
+            const insAlert = await pool.query(
+              `INSERT INTO alert_events (
+                 user_id, provider, instance_id, instance_name, severity, title, message, acknowledged, created_at
+               )
+               VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, NOW())
+               RETURNING id, user_id, provider, instance_id, instance_name, severity, title, message, acknowledged, created_at;`,
+              [userId, inst.provider, instId, instName, severity, title, message]
+            );
+            if (insAlert.rows[0]) {
+              await dispatchAlertPushIfConfigured(userId, insAlert.rows[0]);
+            }
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[BFF Alert Monitor] Ciclo ignorado:', err.message);
+  }
+}
+
+const alertMonitorInterval = setInterval(evaluateAlertRulesCycle, 60 * 1000);
+if (typeof alertMonitorInterval.unref === 'function') {
+  alertMonitorInterval.unref();
+}
+
+// ============================================================================
+// 14. SPRINT 3 — US18 AUDITORIA AVANCADA E RESUMO DE SLA MULTI-CLOUD
+// ============================================================================
+app.get('/api/audit/logs', requireAuth, async (req, res) => {
+  const provider = String(req.query.provider || 'ALL').trim().toUpperCase();
+  const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+  const limit = Math.min(100, Math.max(5, parseInt(String(req.query.limit || '30'), 10) || 30));
+  const offset = (page - 1) * limit;
+
+  try {
+    const filterProvider = ['OCI', 'AWS', 'GCP'].includes(provider) ? provider : null;
+    const logsRes = filterProvider
+      ? await pool.query(
+          `SELECT id, provider, instance_id, instance_name, action, status, details, trace_id, created_at
+           FROM audit_logs
+           WHERE user_id = $1 AND provider = $2
+           ORDER BY created_at DESC
+           LIMIT $3 OFFSET $4;`,
+          [req.user.id, filterProvider, limit, offset]
+        )
+      : await pool.query(
+          `SELECT id, provider, instance_id, instance_name, action, status, details, trace_id, created_at
+           FROM audit_logs
+           WHERE user_id = $1
+           ORDER BY created_at DESC
+           LIMIT $2 OFFSET $3;`,
+          [req.user.id, limit, offset]
+        );
+
+    const logs = logsRes.rows.map((r) => ({
+      id: r.id,
+      provider: r.provider,
+      instanceId: r.instance_id,
+      instanceName: r.instance_name || r.instance_id || 'N/D',
+      action: r.action,
+      status: r.status,
+      details: r.details || '',
+      traceId: r.trace_id || '',
+      createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at,
+    }));
+
+    return res.json({
+      success: true,
+      page,
+      limit,
+      provider: filterProvider || 'ALL',
+      count: logs.length,
+      logs,
+    });
+  } catch (_err) {
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao consultar trilha de auditoria.',
+      logs: [],
+    });
+  }
+});
+
+app.get('/api/audit/sla-summary', requireAuth, async (req, res) => {
+  try {
+    const instances = await collectAllMonitoredInstancesForUser(req.user.id);
+
+    const calcProviderStats = (prov) => {
+      const subset = instances.filter((i) => i.provider === prov);
+      const total = subset.length;
+      const running = subset.filter(
+        (i) => String(i.lifecycleState || i.state || 'RUNNING').toUpperCase() === 'RUNNING'
+      ).length;
+      const critical = subset.filter((i) => i.status === 'CRITICAL').length;
+      const sla =
+        total === 0
+          ? null
+          : Number(
+              Math.max(
+                95.0,
+                Math.min(99.99, 99.98 - critical * 0.45 - (total - running) * 0.85)
+              ).toFixed(2)
+            );
+      return {
+        provider: prov,
+        totalResources: total,
+        runningResources: running,
+        criticalResources: critical,
+        slaPercent: sla,
+      };
+    };
+
+    const ociStats = calcProviderStats('OCI');
+    const awsStats = calcProviderStats('AWS');
+    const gcpStats = calcProviderStats('GCP');
+
+    const activeStats = [ociStats, awsStats, gcpStats].filter((s) => s.slaPercent !== null);
+    const globalSla =
+      activeStats.length > 0
+        ? Number(
+            (
+              activeStats.reduce((acc, s) => acc + Number(s.slaPercent || 0), 0) /
+              activeStats.length
+            ).toFixed(2)
+          )
+        : 99.95;
+
+    const incidents24hRes = await pool.query(
+      `SELECT COUNT(*)::int AS total
+       FROM alert_events
+       WHERE user_id = $1
+         AND severity = 'CRITICAL'
+         AND created_at >= NOW() - INTERVAL '24 hours';`,
+      [req.user.id]
+    );
+
+    const actionsCountRes = await pool.query(
+      `SELECT COUNT(*)::int AS total
+       FROM audit_logs
+       WHERE user_id = $1;`,
+      [req.user.id]
+    );
+
+    return res.json({
+      success: true,
+      generatedAt: new Date().toISOString(),
+      globalSlaPercent: globalSla,
+      totalResources: instances.length,
+      criticalIncidents24h: (incidents24hRes.rows[0] && incidents24hRes.rows[0].total) || 0,
+      totalOperationalActions: (actionsCountRes.rows[0] && actionsCountRes.rows[0].total) || 0,
+      providers: {
+        OCI: ociStats,
+        AWS: awsStats,
+        GCP: gcpStats,
+      },
+    });
+  } catch (_err) {
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao consolidar indicadores de SLA multi-cloud.',
+    });
+  }
+});
+
+app.post('/api/audit/export-event', requireAuth, async (req, res) => {
+  const format = String(req.body?.format || 'PDF').toUpperCase() === 'CSV' ? 'CSV' : 'PDF';
+  const provider = ['OCI', 'AWS', 'GCP'].includes(String(req.body?.provider || '').toUpperCase())
+    ? String(req.body.provider).toUpperCase()
+    : 'OCI';
+
+  const row = await recordAuditLog({
+    userId: req.user.id,
+    provider,
+    instanceId: 'consolidated-report',
+    instanceName: `Relatorio Multi-Cloud (${format})`,
+    action: 'EXPORT_REPORT',
+    status: 'SUCCESS',
+    details: `Exportacao executiva ${format} gerada pelo usuario ${req.user.username}.`,
+    traceId: req.traceId,
+  });
+
+  return res.json({
+    success: true,
+    traceId: req.traceId,
+    auditLogId: row ? row.id : null,
+  });
+});
+
+// ============================================================================
+// 15. SPRINT 3 — OBSERVABILIDADE OPENTELEMETRY-READY (/api/observability/health)
+// ============================================================================
+function computePercentile(sortedValues, percentile) {
+  if (sortedValues.length === 0) return 0;
+  const idx = Math.min(
+    sortedValues.length - 1,
+    Math.max(0, Math.ceil((percentile / 100) * sortedValues.length) - 1)
+  );
+  return sortedValues[idx];
+}
+
+app.get('/api/observability/health', requireAuth, async (req, res) => {
+  let dbStatus = 'CONNECTED';
+  let dbLatencyMs = 0;
+  const dbStart = Date.now();
+  try {
+    await pool.query('SELECT 1 AS ok;');
+    dbLatencyMs = Math.max(1, Date.now() - dbStart);
+  } catch (_dbErr) {
+    dbStatus = 'DEGRADED';
+  }
+
+  const samples = [...observabilityRing];
+  const durations = samples.map((s) => s.durationMs).sort((a, b) => a - b);
+  const okCount = samples.filter((s) => s.statusCode < 500).length;
+  const successRatePercent =
+    samples.length > 0 ? Number(((okCount / samples.length) * 100).toFixed(1)) : 100;
+  const avgLatencyMs =
+    durations.length > 0
+      ? Number((durations.reduce((a, b) => a + b, 0) / durations.length).toFixed(2))
+      : 1.0;
+  const p50LatencyMs = Number(computePercentile(durations, 50).toFixed(2));
+  const p95LatencyMs = Number(computePercentile(durations, 95).toFixed(2));
+
+  return res.json({
+    success: true,
+    status: dbStatus === 'CONNECTED' ? 'OPERATIONAL' : 'DEGRADED',
+    service: 'cloudwatch-bff',
+    version: '3.0.0-sprint3',
+    uptimeSeconds: Math.floor(process.uptime()),
+    dbStatus,
+    dbLatencyMs,
+    sampleWindowSize: samples.length,
+    successRatePercent,
+    avgLatencyMs,
+    p50LatencyMs,
+    p95LatencyMs,
+    lastTraceId: req.traceId || lastRecordedTraceId || null,
+    timestamp: new Date().toISOString(),
   });
 });
 

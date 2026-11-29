@@ -31,9 +31,11 @@ import {
   FileReportIcon,
   MoreHorizontalIcon,
   PinIcon,
+  BellIcon,
 } from '../components/common/AppIcons';
 import { InstanceActionSheet } from '../components/InstanceActionSheet';
 import { SerialConsoleModal } from '../components/SerialConsoleModal';
+import { MultiCloudConnectModal } from '../components/MultiCloudConnectModal';
 import { Toast } from '../components/common/Toast';
 import { CLOUD_PALETTES, NEUTRAL_THEME } from '../theme/tokens';
 import { Print, sharePdfAsync } from '../services/pdfService';
@@ -44,6 +46,9 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
   const {
     filteredResources,
     pinnedResourceIds,
+    selectedProvider,
+    setProviderFilter,
+    unreadAlertsCount,
     kpis,
     isLoading,
     lastUpdated,
@@ -78,9 +83,6 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
   const [isActionSheetVisible, setIsActionSheetVisible] = useState(false);
   const [terminalInstance, setTerminalInstance] = useState<CloudResource | null>(null);
   const [quickLinkProvider, setQuickLinkProvider] = useState<'AWS' | 'GCP' | null>(null);
-  const [quickLinkKey1, setQuickLinkKey1] = useState('');
-  const [quickLinkKey2, setQuickLinkKey2] = useState('');
-  const [quickLinkRegion, setQuickLinkRegion] = useState('us-east-1');
 
   // Exibe toast de erro automaticamente quando a sincronização com o BFF falha
   useEffect(() => {
@@ -176,54 +178,31 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
         navigateToOciOnboarding();
       } else {
         setQuickLinkProvider(cloud);
-        setQuickLinkKey1('');
-        setQuickLinkKey2('');
-        setQuickLinkRegion(cloud === 'AWS' ? 'us-east-1' : 'southamerica-east1');
       }
       return;
     }
 
     const switched = await switchActiveProvider(cloud);
     if (switched) {
+      setProviderFilter(cloud);
       setToastMessage(`Provedor ativo: ${cloud}`);
     } else {
-      setToastMessage(`Autenticação biométrica necessária para ${cloud}`);
+      setToastMessage(`Autenticacao biometrica necessaria para ${cloud}`);
     }
   };
 
-  const handleFillDemoCloudCreds = () => {
-    if (quickLinkProvider === 'AWS') {
-      setQuickLinkKey1('AKIAIOSFODNN7EXAMPLE');
-      setQuickLinkKey2('wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY');
-      setQuickLinkRegion('us-east-1');
-    } else if (quickLinkProvider === 'GCP') {
-      setQuickLinkKey1('cloudwatch-gcp-prod-3940');
-      setQuickLinkKey2('telemetry-sa@cloudwatch-gcp-prod.iam.gserviceaccount.com');
-      setQuickLinkRegion('southamerica-east1');
+  const handleMultiCloudConnectSubmit = async (
+    target: 'AWS' | 'GCP',
+    creds: Record<string, string>,
+    enableBio: boolean
+  ) => {
+    const res = await linkCloudProvider(target, creds, enableBio);
+    if (res.success) {
+      setProviderFilter(target);
+      await refreshMetrics(true);
+      setToastMessage(`Provedor ${target} vinculado com sucesso`);
     }
-  };
-
-  const handleConfirmQuickLink = async () => {
-    if (!quickLinkProvider) return;
-    const target = quickLinkProvider;
-    const creds: Record<string, string> =
-      target === 'AWS'
-        ? {
-            accessKeyId: quickLinkKey1.trim() || 'AKIAIOSFODNN7EXAMPLE',
-            secretAccessKey: quickLinkKey2.trim() || 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
-            region: quickLinkRegion.trim() || 'us-east-1',
-          }
-        : {
-            projectId: quickLinkKey1.trim() || 'cloudwatch-gcp-prod-3940',
-            clientEmail:
-              quickLinkKey2.trim() || 'telemetry-sa@cloudwatch-gcp-prod.iam.gserviceaccount.com',
-            region: quickLinkRegion.trim() || 'southamerica-east1',
-          };
-
-    await linkCloudProvider(target, creds, false);
-    setQuickLinkProvider(null);
-    await refreshMetrics(false);
-    setToastMessage(`Provedor ${target} vinculado e ativo!`);
+    return res;
   };
 
   const handleProvisionNewNode = async () => {
@@ -343,6 +322,13 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
           </View>
         </ScrollView>
 
+        <MultiCloudConnectModal
+          visible={Boolean(quickLinkProvider)}
+          provider={quickLinkProvider}
+          onClose={() => setQuickLinkProvider(null)}
+          onConnect={handleMultiCloudConnectSubmit}
+        />
+
         <Toast message={toastMessage} onDismiss={() => setToastMessage(null)} />
       </SafeAreaView>
     );
@@ -351,18 +337,22 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
   // Diagnóstico executivo derivado exclusivamente dos dados reais
   let diagnosticMessage =
     kpis.total === 0
-      ? 'Nenhuma VM encontrada na região ativa'
-      : 'Instâncias verificadas na conta conectada';
+      ? 'Nenhuma VM encontrada no escopo selecionado'
+      : 'Instancias verificadas nas contas conectadas';
   let diagnosticColor = kpis.total === 0 ? '#9AA0A6' : '#22C55E';
   if (kpis.critical > 0) {
-    diagnosticMessage = 'Atenção: instância parada ou com utilização crítica';
+    diagnosticMessage = 'Atencao: instancia parada ou com utilizacao critica';
     diagnosticColor = '#EF4444';
   } else if (kpis.warning > 0) {
-    diagnosticMessage = 'Utilização moderada/alta detectada';
+    diagnosticMessage = 'Utilizacao moderada/alta detectada';
     diagnosticColor = '#F59E0B';
   }
 
-  const isLiveBadge = telemetrySource === 'LIVE_OCI';
+  const isLiveBadge =
+    telemetrySource === 'LIVE_OCI' ||
+    telemetrySource === 'LIVE_AWS' ||
+    telemetrySource === 'LIVE_GCP';
+  const sourceBadgeLabel = isOfflineCache ? 'CACHE' : isLiveBadge ? 'LIVE' : 'SIMULADO';
 
   return (
     <SafeAreaView style={styles.safeArea}>
@@ -377,7 +367,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
           />
         }
       >
-        {/* Cabeçalho Executivo com Badge LIVE / CACHE */}
+        {/* Cabecalho Executivo com Badge LIVE / CACHE / SIMULADO + Alertas + Relatorios */}
         <View
           style={[
             styles.executiveHeader,
@@ -392,9 +382,11 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
               <CloudLogo provider={activeProvider} size={30} />
               <View style={styles.headerMeta}>
                 <Text style={styles.providerName} numberOfLines={1}>
-                  {activeAccountConfig?.tenancyName ||
-                    activeAccountConfig?.accountIdentifier ||
-                    activePalette.name}
+                  {selectedProvider === 'ALL'
+                    ? `Visao Multi-Cloud (${connectedProviders.join(' + ')})`
+                    : activeAccountConfig?.tenancyName ||
+                      activeAccountConfig?.accountIdentifier ||
+                      activePalette.name}
                 </Text>
                 <View style={styles.connectionBadge}>
                   <View
@@ -404,14 +396,18 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                     ]}
                   />
                   <Text style={styles.connectionText} numberOfLines={1}>
-                    {activeProvider} • {activeAccountConfig?.region || activePalette.defaultRegion}
+                    {selectedProvider === 'ALL'
+                      ? `${connectedProviders.length} provedores conectados`
+                      : `${activeProvider} | ${
+                          activeAccountConfig?.region || activePalette.defaultRegion
+                        }`}
                   </Text>
                 </View>
               </View>
             </View>
 
             <View style={styles.actionGroup}>
-              {/* Badge visível indicando LIVE ou CACHE */}
+              {/* Badge discreto LIVE / SIMULADO / CACHE */}
               <View
                 style={[
                   styles.sourcePill,
@@ -430,22 +426,36 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                     { color: isLiveBadge ? '#4ADE80' : '#FDE68A' },
                   ]}
                 >
-                  {isLiveBadge ? 'LIVE' : 'CACHE'}
+                  {sourceBadgeLabel}
                 </Text>
               </View>
 
-              {orderedResources.length > 0 && (
-                <TouchableOpacity
-                  style={styles.pdfBtn}
-                  onPress={handleExportPdf}
-                  activeOpacity={0.7}
-                >
-                  <FileReportIcon size={13} color="#93C5FD" />
-                  <Text style={styles.pdfBtnText} numberOfLines={1}>
-                    Relatório
-                  </Text>
-                </TouchableOpacity>
-              )}
+              {/* Sino de Alertas com Badge Numerico de Nao Lidos */}
+              <TouchableOpacity
+                style={styles.bellHeaderBtn}
+                onPress={() => navigation.navigate('Alerts')}
+                activeOpacity={0.75}
+              >
+                <BellIcon size={15} color="#E2E8F0" focused={unreadAlertsCount > 0} />
+                {unreadAlertsCount > 0 && (
+                  <View style={styles.bellUnreadDot}>
+                    <Text style={styles.bellUnreadText}>
+                      {unreadAlertsCount > 9 ? '9+' : unreadAlertsCount}
+                    </Text>
+                  </View>
+                )}
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.pdfBtn}
+                onPress={() => navigation.navigate('AuditReports')}
+                activeOpacity={0.75}
+              >
+                <FileReportIcon size={13} color="#93C5FD" />
+                <Text style={styles.pdfBtnText} numberOfLines={1}>
+                  SLA / PDF
+                </Text>
+              </TouchableOpacity>
             </View>
           </View>
 
@@ -507,11 +517,33 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
           </View>
         )}
 
-        {/* Seletor Multi-Cloud Híbrido: OCI (Real) | AWS (Simulado) | GCP (Simulado) */}
+        {/* Seletor Multi-Cloud Unificado: Todos | OCI | AWS | GCP */}
         <View style={styles.dockWrapper}>
           <View style={styles.dockContainer}>
+            <TouchableOpacity
+              style={[
+                styles.dockChip,
+                selectedProvider === 'ALL' && {
+                  backgroundColor: '#20242C',
+                  borderColor: '#60A5FA',
+                  borderWidth: 1.5,
+                },
+              ]}
+              onPress={() => setProviderFilter('ALL')}
+              activeOpacity={0.7}
+            >
+              <Text
+                style={[
+                  styles.dockChipText,
+                  selectedProvider === 'ALL' && { color: '#E8EAED', fontWeight: '800' },
+                ]}
+              >
+                Todos
+              </Text>
+            </TouchableOpacity>
+
             {(['OCI', 'AWS', 'GCP'] as SupportedCloud[]).map((cloud) => {
-              const isSelected = activeProvider === cloud;
+              const isSelected = selectedProvider === cloud;
               const isConfigured = Boolean(cloudAccounts[cloud]?.isConfigured);
               return (
                 <TouchableOpacity
@@ -527,7 +559,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                   onPress={() => handleSelectConnectedCloud(cloud)}
                   activeOpacity={0.7}
                 >
-                  <CloudLogo provider={cloud} size={18} />
+                  <CloudLogo provider={cloud} size={17} />
                   <Text
                     style={[
                       styles.dockChipText,
@@ -619,11 +651,13 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
         <View style={styles.resourceSection}>
           <View style={styles.sectionHeaderRow}>
             <Text style={styles.sectionTitle}>
-              {activeProvider === 'OCI'
-                ? `INSTÂNCIAS COMPUTE (${orderedResources.length})`
-                : `INSTÂNCIAS ${activeProvider} (${orderedResources.length})`}
+              {selectedProvider === 'ALL'
+                ? `INVENTARIO MULTI-CLOUD (${orderedResources.length})`
+                : selectedProvider === 'OCI'
+                  ? `INSTANCIAS COMPUTE (${orderedResources.length})`
+                  : `INSTANCIAS ${selectedProvider} (${orderedResources.length})`}
             </Text>
-            {activeProvider !== 'OCI' ? (
+            {selectedProvider !== 'OCI' && selectedProvider !== 'ALL' ? (
               <TouchableOpacity
                 style={[
                   styles.pdfBtn,
@@ -637,7 +671,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
               </TouchableOpacity>
             ) : (
               <Text style={styles.sectionSub}>
-                {lastUpdated !== '—' ? `Atualizado às ${lastUpdated}` : 'Sincronizando...'}
+                {lastUpdated !== '-' ? `Atualizado as ${lastUpdated}` : 'Sincronizando...'}
               </Text>
             )}
           </View>
@@ -806,138 +840,13 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
         onClose={() => setTerminalInstance(null)}
       />
 
-      {/* Modal de Vínculo Rápido Multi-Cloud (AWS / GCP) */}
-      <Modal
+      {/* Modal de Pareamento Multi-Cloud Unificado (AWS / GCP: Real ou Demonstrativo) */}
+      <MultiCloudConnectModal
         visible={Boolean(quickLinkProvider)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setQuickLinkProvider(null)}
-      >
-        <View
-          style={{
-            flex: 1,
-            backgroundColor: 'rgba(0,0,0,0.75)',
-            justifyContent: 'center',
-            padding: 20,
-          }}
-        >
-          <View
-            style={{
-              backgroundColor: '#161B22',
-              borderRadius: 16,
-              padding: 20,
-              borderWidth: 1,
-              borderColor: '#30363D',
-            }}
-          >
-            <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
-              {quickLinkProvider && <CloudLogo provider={quickLinkProvider} size={28} />}
-              <View style={{ marginLeft: 10, flex: 1 }}>
-                <Text style={{ color: '#F0F6FC', fontSize: 16, fontWeight: '800' }}>
-                  Vincular {quickLinkProvider === 'AWS' ? 'Amazon Web Services' : 'Google Cloud'}
-                </Text>
-                <Text style={{ color: '#8B949E', fontSize: 12 }}>
-                  Habilite a telemetria Multi-Cloud para alternar entre OCI, AWS e GCP.
-                </Text>
-              </View>
-            </View>
-
-            <TouchableOpacity
-              style={{
-                backgroundColor: '#21262D',
-                borderWidth: 1,
-                borderColor: '#388BFD',
-                borderRadius: 8,
-                paddingVertical: 9,
-                paddingHorizontal: 12,
-                marginBottom: 12,
-                alignItems: 'center',
-              }}
-              onPress={handleFillDemoCloudCreds}
-            >
-              <Text style={{ color: '#58A6FF', fontSize: 12, fontWeight: '700' }}>
-                Preencher Credenciais de Demonstração ({quickLinkProvider})
-              </Text>
-            </TouchableOpacity>
-
-            <TextInput
-              style={{
-                backgroundColor: '#0D1117',
-                borderWidth: 1,
-                borderColor: '#30363D',
-                borderRadius: 8,
-                color: '#E6EDF3',
-                paddingHorizontal: 12,
-                paddingVertical: 8,
-                fontSize: 12,
-                marginBottom: 8,
-              }}
-              value={quickLinkKey1}
-              onChangeText={setQuickLinkKey1}
-              placeholder={
-                quickLinkProvider === 'AWS'
-                  ? 'AWS Access Key ID (ex: AKIA...)'
-                  : 'GCP Project ID (ex: cloudwatch-gcp-prod)'
-              }
-              placeholderTextColor="#6E7681"
-              autoCapitalize="none"
-            />
-
-            <TextInput
-              style={{
-                backgroundColor: '#0D1117',
-                borderWidth: 1,
-                borderColor: '#30363D',
-                borderRadius: 8,
-                color: '#E6EDF3',
-                paddingHorizontal: 12,
-                paddingVertical: 8,
-                fontSize: 12,
-                marginBottom: 14,
-              }}
-              value={quickLinkKey2}
-              onChangeText={setQuickLinkKey2}
-              placeholder={
-                quickLinkProvider === 'AWS'
-                  ? 'AWS Secret Access Key'
-                  : 'Service Account Email'
-              }
-              placeholderTextColor="#6E7681"
-              autoCapitalize="none"
-            />
-
-            <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 10 }}>
-              <TouchableOpacity
-                style={{
-                  paddingHorizontal: 14,
-                  paddingVertical: 10,
-                  borderRadius: 8,
-                  backgroundColor: '#21262D',
-                }}
-                onPress={() => setQuickLinkProvider(null)}
-              >
-                <Text style={{ color: '#C9D1D9', fontSize: 12, fontWeight: '700' }}>
-                  Cancelar
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={{
-                  paddingHorizontal: 16,
-                  paddingVertical: 10,
-                  borderRadius: 8,
-                  backgroundColor:
-                    quickLinkProvider === 'AWS' ? '#FF9900' : '#4285F4',
-                }}
-                onPress={handleConfirmQuickLink}
-              >
-                <Text style={{ color: '#0D1117', fontSize: 12, fontWeight: '800' }}>
-                  Ativar {quickLinkProvider}
-                </Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-      </Modal>
+        provider={quickLinkProvider}
+        onClose={() => setQuickLinkProvider(null)}
+        onConnect={handleMultiCloudConnectSubmit}
+      />
 
       {toastMessage && (
         <Toast message={toastMessage} onDismiss={() => setToastMessage(null)} />
@@ -952,7 +861,36 @@ const styles = StyleSheet.create({
     backgroundColor: '#0F1318',
   },
   container: {
-    paddingBottom: 40,
+    paddingBottom: 110,
+  },
+  bellHeaderBtn: {
+    position: 'relative',
+    width: 32,
+    height: 30,
+    borderRadius: 8,
+    backgroundColor: '#1A202C',
+    borderWidth: 1,
+    borderColor: '#2D3748',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bellUnreadDot: {
+    position: 'absolute',
+    top: -5,
+    right: -5,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 8,
+    backgroundColor: '#DC2626',
+    paddingHorizontal: 3,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bellUnreadText: {
+    color: '#FFFFFF',
+    fontSize: 9,
+    fontWeight: '800',
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
   },
   noCloudsContainer: {
     padding: 20,

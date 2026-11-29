@@ -9,6 +9,8 @@ import { RegisterScreen } from '../screens/RegisterScreen';
 import { LoginScreen } from '../screens/LoginScreen';
 import { DashboardScreen } from '../screens/DashboardScreen';
 import { MetricsDetailScreen } from '../screens/MetricsDetailScreen';
+import { AlertsScreen } from '../screens/AlertsScreen';
+import { AuditReportsScreen } from '../screens/AuditReportsScreen';
 import { SettingsScreen } from '../screens/SettingsScreen';
 import {
   OciOnboardingScreen,
@@ -16,13 +18,20 @@ import {
 } from '../screens/OciOnboardingScreen';
 import { NEUTRAL_THEME, CLOUD_PALETTES } from '../theme/tokens';
 import { useAuth } from '../context/AuthContext';
-import { DashboardIcon } from '../components/common/AppIcons';
+import { useCloud } from '../context/CloudContext';
+import {
+  DashboardIcon,
+  BellIcon,
+  ShieldAuditIcon,
+} from '../components/common/AppIcons';
 
 const Stack = createNativeStackNavigator();
 const Tab = createBottomTabNavigator();
 
 const MainTabs: React.FC = () => {
   const { activeProvider, hasConnectedClouds } = useAuth();
+  const { unreadAlertsCount } = useCloud();
+
   const activeColor = hasConnectedClouds
     ? CLOUD_PALETTES[activeProvider]?.primary || '#8AB4F8'
     : '#8AB4F8';
@@ -49,7 +58,7 @@ const MainTabs: React.FC = () => {
                 focused && { borderColor: color, backgroundColor: '#20242C' },
               ]}
             >
-              <DashboardIcon size={18} color={color} focused={focused} />
+              <DashboardIcon size={17} color={color} focused={focused} />
             </View>
           ),
         }}
@@ -58,7 +67,7 @@ const MainTabs: React.FC = () => {
         name="MetricsDetail"
         component={MetricsDetailScreen}
         options={{
-          tabBarLabel: 'MÉTRICAS',
+          tabBarLabel: 'METRICAS',
           tabBarIcon: ({ focused, color }) => (
             <View
               style={[
@@ -68,8 +77,44 @@ const MainTabs: React.FC = () => {
             >
               <Image
                 source={require('../assets/images/analytics-2-512.png')}
-                style={{ width: 18, height: 18, tintColor: color, resizeMode: 'contain' }}
+                style={{ width: 17, height: 17, tintColor: color, resizeMode: 'contain' }}
               />
+            </View>
+          ),
+        }}
+      />
+      <Tab.Screen
+        name="Alerts"
+        component={AlertsScreen}
+        options={{
+          tabBarLabel: 'ALERTAS',
+          tabBarBadge: unreadAlertsCount > 0 ? unreadAlertsCount : undefined,
+          tabBarBadgeStyle: styles.unreadTabBadge,
+          tabBarIcon: ({ focused, color }) => (
+            <View
+              style={[
+                styles.tabIconBadge,
+                focused && { borderColor: color, backgroundColor: '#20242C' },
+              ]}
+            >
+              <BellIcon size={17} color={color} focused={focused} />
+            </View>
+          ),
+        }}
+      />
+      <Tab.Screen
+        name="AuditReports"
+        component={AuditReportsScreen}
+        options={{
+          tabBarLabel: 'AUDITORIA',
+          tabBarIcon: ({ focused, color }) => (
+            <View
+              style={[
+                styles.tabIconBadge,
+                focused && { borderColor: color, backgroundColor: '#20242C' },
+              ]}
+            >
+              <ShieldAuditIcon size={17} color={color} focused={focused} />
             </View>
           ),
         }}
@@ -78,7 +123,7 @@ const MainTabs: React.FC = () => {
         name="Settings"
         component={SettingsScreen}
         options={{
-          tabBarLabel: 'CONTA & NUVENS',
+          tabBarLabel: 'CONTA',
           tabBarIcon: ({ focused, color }) => (
             <View
               style={[
@@ -88,7 +133,7 @@ const MainTabs: React.FC = () => {
             >
               <Image
                 source={require('../assets/images/settings-4-512.png')}
-                style={{ width: 18, height: 18, tintColor: color, resizeMode: 'contain' }}
+                style={{ width: 17, height: 17, tintColor: color, resizeMode: 'contain' }}
               />
             </View>
           ),
@@ -119,6 +164,8 @@ export const AppNavigator: React.FC = () => {
               <Stack.Screen name="Main" component={MainTabs} />
               <Stack.Screen name="Dashboard" component={DashboardScreen} />
               <Stack.Screen name="MetricsDetailModal" component={MetricsDetailScreen} />
+              <Stack.Screen name="AuditReportsModal" component={AuditReportsScreen} />
+              <Stack.Screen name="AlertsModal" component={AlertsScreen} />
             </>
           ) : (
             <>
@@ -128,6 +175,8 @@ export const AppNavigator: React.FC = () => {
               <Stack.Screen name="ConnectCloudsIntro" component={ConnectCloudsIntroScreen} />
               <Stack.Screen name="Dashboard" component={DashboardScreen} />
               <Stack.Screen name="MetricsDetailModal" component={MetricsDetailScreen} />
+              <Stack.Screen name="AuditReportsModal" component={AuditReportsScreen} />
+              <Stack.Screen name="AlertsModal" component={AlertsScreen} />
             </>
           )
         ) : (
@@ -147,24 +196,33 @@ const styles = StyleSheet.create({
     backgroundColor: NEUTRAL_THEME.surfaceCard,
     borderTopColor: NEUTRAL_THEME.borderDefault,
     borderTopWidth: 1,
-    height: 64,
+    height: 66,
     paddingBottom: 8,
     paddingTop: 8,
   },
   tabLabel: {
-    fontSize: 9,
+    fontSize: 8.5,
     fontWeight: '800',
     fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-    letterSpacing: 0.5,
+    letterSpacing: 0.4,
     marginTop: 2,
   },
   tabIconBadge: {
-    paddingHorizontal: 8,
+    paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: 6,
     borderWidth: 1,
     borderColor: 'transparent',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  unreadTabBadge: {
+    backgroundColor: '#DC2626',
+    color: '#FFFFFF',
+    fontSize: 9,
+    fontWeight: '800',
+    minWidth: 16,
+    height: 16,
+    lineHeight: 14,
   },
 });

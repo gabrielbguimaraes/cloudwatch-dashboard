@@ -73,6 +73,9 @@ interface AuthContextData {
   logoutMaster: () => Promise<void>;
   logout: () => void;
   revokeBiometricsOnDevice: () => Promise<boolean>;
+  verifyStepUpBiometrics: (
+    actionDescription: string
+  ) => Promise<{ ok: boolean; method: 'BIOMETRIC' | 'FALLBACK_CONFIRM'; cancelled?: boolean }>;
   hasStoredCredentials: boolean;
   storedCredentials: null;
   selectedLoginProvider: CloudProvider;
@@ -219,9 +222,16 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       // ignora erro de parse
     }
 
-    // 2. Consulta o BFF para obter as contas OCI reais vinculadas a este usuario
-    const [accountsRes, statusRes] = await Promise.all([
-      apiClient.get<{ accounts?: OciAccountSummary[]; isOwner?: boolean }>('/oci/accounts'),
+    // 2. Consulta o BFF para obter todas as contas conectadas (OCI, AWS e GCP) vinculadas a este usuario
+    const [accountsRes, multiRes, statusRes] = await Promise.all([
+      apiClient.get<{ accounts?: OciAccountSummary[]; allAccounts?: any[]; isOwner?: boolean }>('/oci/accounts'),
+      apiClient.get<{
+        accounts?: any[];
+        ociAccounts?: OciAccountSummary[];
+        awsAccount?: any;
+        gcpAccount?: any;
+        isOwner?: boolean;
+      }>('/accounts'),
       apiClient.get<{ isOwner?: boolean }>('/oci/status'),
     ]);
 
@@ -232,7 +242,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
 
     if (accountsRes.ok && accountsRes.data && Array.isArray(accountsRes.data.accounts)) {
-      const serverOciAccounts = accountsRes.data.accounts;
+      const serverOciAccounts = accountsRes.data.accounts.filter(
+        (a: any) => !a.provider || a.provider === 'OCI'
+      );
       setOciAccountsList(serverOciAccounts);
 
       if (serverOciAccounts.length > 0) {
@@ -268,9 +280,53 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           OCI: createEmptyAccountsState().OCI,
         };
       }
-
-      await AsyncStorage.setItem(storageKey, JSON.stringify(baseAccounts)).catch(() => {});
     }
+
+    if (multiRes.ok && multiRes.data) {
+      const awsAcc = multiRes.data.awsAccount;
+      if (awsAcc) {
+        baseAccounts = {
+          ...baseAccounts,
+          AWS: {
+            id: awsAcc.id,
+            provider: 'AWS',
+            isConfigured: true,
+            biometricsEnabled: Boolean(baseAccounts.AWS.biometricsEnabled || awsAcc.biometricsEnabled),
+            accountIdentifier: awsAcc.accountIdentifier || 'Conta AWS',
+            tenancyName: awsAcc.tenancyName || `AWS (${awsAcc.region || 'us-east-1'})`,
+            region: awsAcc.region || 'us-east-1',
+            subscribedRegions: awsAcc.subscribedRegions || [awsAcc.region || 'us-east-1'],
+            permissionStatus: 'OK',
+            authMode: awsAcc.authMode || 'USER_API_KEY',
+            credentials: {},
+            lastSyncedAt: new Date().toISOString(),
+          },
+        };
+      }
+
+      const gcpAcc = multiRes.data.gcpAccount;
+      if (gcpAcc) {
+        baseAccounts = {
+          ...baseAccounts,
+          GCP: {
+            id: gcpAcc.id,
+            provider: 'GCP',
+            isConfigured: true,
+            biometricsEnabled: Boolean(baseAccounts.GCP.biometricsEnabled || gcpAcc.biometricsEnabled),
+            accountIdentifier: gcpAcc.accountIdentifier || 'Projeto GCP',
+            tenancyName: gcpAcc.tenancyName || `GCP (${gcpAcc.region || 'southamerica-east1-b'})`,
+            region: gcpAcc.region || 'southamerica-east1-b',
+            subscribedRegions: gcpAcc.subscribedRegions || [gcpAcc.region || 'southamerica-east1-b'],
+            permissionStatus: 'OK',
+            authMode: gcpAcc.authMode || 'USER_API_KEY',
+            credentials: {},
+            lastSyncedAt: new Date().toISOString(),
+          },
+        };
+      }
+    }
+
+    await AsyncStorage.setItem(storageKey, JSON.stringify(baseAccounts)).catch(() => {});
 
     setCloudAccounts(baseAccounts);
     const firstConnected = (['OCI', 'AWS', 'GCP'] as SupportedCloud[]).find(
@@ -558,6 +614,48 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     enableBiometrics: boolean
   ): Promise<{ success: boolean; error?: string; permissionStatus?: string; hint?: string }> => {
     if (provider === 'AWS' || provider === 'GCP') {
+      const connectMode = credentials.mode === 'DEMO' ? 'DEMO' : 'USER_API_KEY';
+      const defaultRegion =
+        provider === 'AWS'
+          ? (credentials.region || 'us-east-1').trim()
+          : (credentials.zone || credentials.region || 'southamerica-east1-b').trim();
+
+      const endpoint = provider === 'AWS' ? '/aws/connect' : '/gcp/connect';
+      const bffBody =
+        provider === 'AWS'
+          ? {
+              accessKeyId: credentials.accessKeyId || '',
+              secretAccessKey: credentials.secretAccessKey || '',
+              region: defaultRegion,
+              mode: connectMode,
+            }
+          : {
+              projectId: credentials.projectId || '',
+              zone: defaultRegion,
+              serviceAccountJson: credentials.serviceAccountJson || '',
+              mode: connectMode,
+            };
+
+      const bffRes = await apiClient.post<{
+        success: boolean;
+        mode?: 'USER_API_KEY' | 'DEMO';
+        account?: any;
+        error?: string;
+      }>(endpoint, bffBody);
+
+      // Limpa imediatamente segredos em memoria
+      if (credentials.secretAccessKey) credentials.secretAccessKey = '';
+      if (credentials.serviceAccountJson) credentials.serviceAccountJson = '';
+
+      if (!bffRes.ok && !bffRes.isNetworkError) {
+        return {
+          success: false,
+          error:
+            bffRes.error ||
+            `Credenciais ${provider} invalidas. Verifique os campos ou ative o Ambiente Demonstrativo.`,
+        };
+      }
+
       let bioSuccess = false;
       if (enableBiometrics) {
         try {
@@ -576,35 +674,37 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         }
       }
 
+      const savedAcc = bffRes.data?.account;
+      const resolvedMode: 'USER_API_KEY' | 'DEMO' =
+        bffRes.data?.mode || (connectMode === 'DEMO' ? 'DEMO' : 'USER_API_KEY');
       const accountIdentifier =
-        provider === 'AWS'
-          ? credentials.accessKeyId || 'AKIA-PROD-AWS-EAST1'
-          : credentials.projectId || 'gcp-cloudwatch-prod';
-      const defaultRegion =
-        provider === 'AWS'
-          ? credentials.region || 'us-east-1'
-          : credentials.region || 'southamerica-east1';
+        savedAcc?.accountIdentifier ||
+        (provider === 'AWS'
+          ? connectMode === 'DEMO'
+            ? `AWS Demo (${defaultRegion})`
+            : credentials.accessKeyId || 'AWS EC2'
+          : connectMode === 'DEMO'
+            ? `${credentials.projectId || 'cloudwatch-gcp-prd'} (Demo)`
+            : credentials.projectId || 'Google Cloud');
 
       const updated: Record<SupportedCloud, CloudCredentialConfig> = {
         ...cloudAccounts,
         [provider]: {
-          id: `acc-${provider.toLowerCase()}-${Date.now().toString(36)}`,
+          id: savedAcc?.id || `acc-${provider.toLowerCase()}-${Date.now().toString(36)}`,
           provider,
           isConfigured: true,
           biometricsEnabled: bioSuccess,
           accountIdentifier,
           tenancyName:
-            provider === 'AWS'
-              ? `AWS Production (${defaultRegion})`
-              : `Google Cloud (${accountIdentifier})`,
-          region: defaultRegion,
-          subscribedRegions: [defaultRegion],
+            savedAcc?.tenancyName ||
+            (provider === 'AWS'
+              ? `AWS EC2 (${defaultRegion})`
+              : `Google Cloud (${accountIdentifier})`),
+          region: savedAcc?.region || defaultRegion,
+          subscribedRegions: [savedAcc?.region || defaultRegion],
           permissionStatus: 'OK',
-          authMode: 'USER_API_KEY',
-          credentials: {
-            region: defaultRegion,
-            accountIdentifier,
-          },
+          authMode: resolvedMode,
+          credentials: {},
           lastSyncedAt: new Date().toISOString(),
         },
       };
@@ -756,6 +856,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             return false;
           }
         }
+      } else {
+        await apiClient.delete(`/accounts/provider/${encodeURIComponent(provider)}`).catch(() => {});
       }
 
       const updated: Record<SupportedCloud, CloudCredentialConfig> = {
@@ -894,6 +996,49 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   };
 
+  /**
+   * US16 - Seguranca Step-Up para Acoes Criticas (STOP e REBOOT):
+   * Solicita validacao biometrica nativa quando disponivel no aparelho;
+   * caso o dispositivo nao tenha biometria cadastrada, faz fallback gracioso
+   * para confirmacao explicita ja realizada pelo usuario no modal, nunca travando o fluxo.
+   */
+  const verifyStepUpBiometrics = async (
+    actionDescription: string
+  ): Promise<{ ok: boolean; method: 'BIOMETRIC' | 'FALLBACK_CONFIRM'; cancelled?: boolean }> => {
+    if (!biometricAvailableOnDevice) {
+      return { ok: true, method: 'FALLBACK_CONFIRM' };
+    }
+
+    try {
+      const supported = await Keychain.getSupportedBiometryType().catch(() => null);
+      if (!supported) {
+        return { ok: true, method: 'FALLBACK_CONFIRM' };
+      }
+
+      const gate = await Keychain.getGenericPassword({
+        service: BIOMETRIC_GATE_SERVICE,
+        authenticationPrompt: {
+          title: 'Confirmacao de Seguranca',
+          subtitle: 'Operacao critica em instancia',
+          description: actionDescription,
+          cancel: 'Cancelar',
+        },
+      });
+
+      if (gate && gate.username) {
+        return { ok: true, method: 'BIOMETRIC' };
+      }
+      // Caso o marcador biometrico ainda nao esteja gravado, permite fallback confirmado no modal
+      return { ok: true, method: 'FALLBACK_CONFIRM' };
+    } catch (err: any) {
+      const msg = String(err?.message || '').toLowerCase();
+      if (msg.includes('cancel') || msg.includes('user canceled') || msg.includes('negative')) {
+        return { ok: false, method: 'BIOMETRIC', cancelled: true };
+      }
+      return { ok: true, method: 'FALLBACK_CONFIRM' };
+    }
+  };
+
   // Sessao sem valores fabricados: role vem do BFF (padrao USER) e 2FA permanece false ate ser implementado
   const session: UserSession | null =
     isAuthenticated && masterUser
@@ -940,6 +1085,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         logoutMaster,
         logout,
         revokeBiometricsOnDevice,
+        verifyStepUpBiometrics,
         hasStoredCredentials: Boolean(masterUser),
         storedCredentials: null,
         selectedLoginProvider: activeProvider,

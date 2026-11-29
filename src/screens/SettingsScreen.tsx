@@ -8,7 +8,7 @@
  *  - Limpeza de cache restrita exclusivamente às chaves do usuário autenticado.
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -19,15 +19,27 @@ import {
   Alert,
   Switch,
   Platform,
+  ActivityIndicator,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useAuth } from '../context/AuthContext';
 import { useCloud } from '../context/CloudContext';
 import { AppImage } from '../components/common/AppImage';
 import { CloudLogo } from '../components/common/CloudLogo';
-import { FingerprintIcon } from '../components/common/AppIcons';
+import {
+  FingerprintIcon,
+  ActivityPulseIcon,
+  ShieldAuditIcon,
+  RefreshCwIcon,
+} from '../components/common/AppIcons';
+import { MultiCloudConnectModal } from '../components/MultiCloudConnectModal';
 import { Toast } from '../components/common/Toast';
 import { CLOUD_PALETTES, NEUTRAL_THEME } from '../theme/tokens';
+import {
+  telemetryRepository,
+  BffObservabilityHealth,
+} from '../services/telemetryRepository';
+import { getLastResponseTraceInfo } from '../services/apiClient';
 import type { SupportedCloud } from '../types/auth';
 
 export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
@@ -47,6 +59,42 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
   const { refreshMetrics } = useCloud();
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isUnlinking, setIsUnlinking] = useState<boolean>(false);
+  const [connectModalProvider, setConnectModalProvider] = useState<'AWS' | 'GCP' | null>(null);
+  const [bffHealth, setBffHealth] = useState<BffObservabilityHealth | null>(null);
+  const [clientLatencyMs, setClientLatencyMs] = useState<number | null>(null);
+  const [isCheckingBff, setIsCheckingBff] = useState<boolean>(false);
+
+  const loadBffHealth = useCallback(async () => {
+    setIsCheckingBff(true);
+    try {
+      const res = await telemetryRepository.getBffObservabilityHealth();
+      if (res.ok && res.health) {
+        setBffHealth(res.health);
+        setClientLatencyMs(res.clientLatencyMs);
+      } else {
+        setBffHealth(null);
+      }
+    } finally {
+      setIsCheckingBff(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadBffHealth();
+  }, [loadBffHealth]);
+
+  const handleMultiCloudConnect = async (
+    target: 'AWS' | 'GCP',
+    creds: Record<string, string>,
+    enableBio: boolean
+  ) => {
+    const res = await linkCloudProvider(target, creds, enableBio);
+    if (res.success) {
+      await refreshMetrics(true);
+      setToastMessage(`Conexao ${target} salva e criptografada`);
+    }
+    return res;
+  };
 
   const maskAccountIdentifier = (id?: string): string => {
     if (!id || id.trim().length === 0) return 'Não informado';
@@ -405,7 +453,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
 
           <View style={styles.divider} />
 
-          {/* AMAZON WEB SERVICES (AWS) — Multi-Cloud Híbrido */}
+          {/* AMAZON WEB SERVICES (AWS) — US14 */}
           <View style={styles.cloudRow}>
             <View style={styles.cloudRowTop}>
               <View style={styles.cloudTitleBlock}>
@@ -414,7 +462,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   <Text style={styles.cloudNameText}>{CLOUD_PALETTES.AWS.name}</Text>
                   <Text style={styles.cloudIdText}>
                     {cloudAccounts.AWS?.isConfigured
-                      ? `${maskAccountIdentifier(cloudAccounts.AWS.accountIdentifier)} • ${cloudAccounts.AWS.region}`
+                      ? `${maskAccountIdentifier(cloudAccounts.AWS.accountIdentifier)} | ${cloudAccounts.AWS.region}`
                       : 'Nenhuma conta vinculada'}
                   </Text>
                 </View>
@@ -430,12 +478,12 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   ]}
                 >
                   <Text style={[styles.statusBadgeText, { color: CLOUD_PALETTES.AWS.badgeText }]}>
-                    SIMULADO ATIVO
+                    {cloudAccounts.AWS.authMode === 'DEMO' ? 'SIMULADO' : 'CONECTADA'}
                   </Text>
                 </View>
               ) : (
                 <View style={styles.statusBadgeUnlinked}>
-                  <Text style={styles.statusBadgeUnlinkedText}>NÃO CONECTADA</Text>
+                  <Text style={styles.statusBadgeUnlinkedText}>NAO CONECTADA</Text>
                 </View>
               )}
             </View>
@@ -446,6 +494,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   style={styles.revokeButton}
                   onPress={async () => {
                     await unlinkCloudProvider('AWS');
+                    await refreshMetrics(true);
                     setToastMessage('Conta AWS desconectada.');
                   }}
                 >
@@ -457,21 +506,10 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                     styles.connectButtonPrimary,
                     { backgroundColor: CLOUD_PALETTES.AWS.primary },
                   ]}
-                  onPress={async () => {
-                    await linkCloudProvider(
-                      'AWS',
-                      {
-                        accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
-                        secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
-                        region: 'us-east-1',
-                      },
-                      false
-                    );
-                    setToastMessage('Credenciais AWS de demonstração ativadas!');
-                  }}
+                  onPress={() => setConnectModalProvider('AWS')}
                 >
                   <Text style={[styles.connectButtonPrimaryText, { color: '#111827' }]}>
-                    Preencher Credenciais Demo (AWS)
+                    Conectar AWS (Real ou Demo)
                   </Text>
                 </TouchableOpacity>
               )}
@@ -480,7 +518,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
 
           <View style={styles.divider} />
 
-          {/* GOOGLE CLOUD PLATFORM (GCP) — Multi-Cloud Híbrido */}
+          {/* GOOGLE CLOUD PLATFORM (GCP) — US15 */}
           <View style={styles.cloudRow}>
             <View style={styles.cloudRowTop}>
               <View style={styles.cloudTitleBlock}>
@@ -489,7 +527,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   <Text style={styles.cloudNameText}>{CLOUD_PALETTES.GCP.name}</Text>
                   <Text style={styles.cloudIdText}>
                     {cloudAccounts.GCP?.isConfigured
-                      ? `${maskAccountIdentifier(cloudAccounts.GCP.accountIdentifier)} • ${cloudAccounts.GCP.region}`
+                      ? `${maskAccountIdentifier(cloudAccounts.GCP.accountIdentifier)} | ${cloudAccounts.GCP.region}`
                       : 'Nenhum projeto vinculado'}
                   </Text>
                 </View>
@@ -505,12 +543,12 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   ]}
                 >
                   <Text style={[styles.statusBadgeText, { color: CLOUD_PALETTES.GCP.badgeText }]}>
-                    SIMULADO ATIVO
+                    {cloudAccounts.GCP.authMode === 'DEMO' ? 'SIMULADO' : 'CONECTADA'}
                   </Text>
                 </View>
               ) : (
                 <View style={styles.statusBadgeUnlinked}>
-                  <Text style={styles.statusBadgeUnlinkedText}>NÃO CONECTADA</Text>
+                  <Text style={styles.statusBadgeUnlinkedText}>NAO CONECTADA</Text>
                 </View>
               )}
             </View>
@@ -521,6 +559,7 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                   style={styles.revokeButton}
                   onPress={async () => {
                     await unlinkCloudProvider('GCP');
+                    await refreshMetrics(true);
                     setToastMessage('Projeto GCP desconectado.');
                   }}
                 >
@@ -532,26 +571,98 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                     styles.connectButtonPrimary,
                     { backgroundColor: CLOUD_PALETTES.GCP.primary },
                   ]}
-                  onPress={async () => {
-                    await linkCloudProvider(
-                      'GCP',
-                      {
-                        projectId: 'cloudwatch-gcp-prod-3940',
-                        clientEmail: 'telemetry-sa@cloudwatch-gcp-prod.iam.gserviceaccount.com',
-                        region: 'southamerica-east1',
-                      },
-                      false
-                    );
-                    setToastMessage('Credenciais GCP de demonstração ativadas!');
-                  }}
+                  onPress={() => setConnectModalProvider('GCP')}
                 >
                   <Text style={styles.connectButtonPrimaryText}>
-                    Preencher Credenciais Demo (GCP)
+                    Conectar Google Cloud (Real ou Demo)
                   </Text>
                 </TouchableOpacity>
               )}
             </View>
           </View>
+        </View>
+
+        {/* 2.5. Saude do BFF & Telemetria (Observabilidade OpenTelemetry-Ready) */}
+        <View style={styles.card}>
+          <View style={styles.obsHeaderRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+              <ActivityPulseIcon size={15} color="#34D399" />
+              <Text style={styles.sectionTag}>SAUDE DO BFF & TELEMETRIA</Text>
+            </View>
+            <TouchableOpacity
+              style={styles.obsRefreshBtn}
+              onPress={loadBffHealth}
+              disabled={isCheckingBff}
+            >
+              {isCheckingBff ? (
+                <ActivityIndicator size="small" color="#93C5FD" />
+              ) : (
+                <>
+                  <RefreshCwIcon size={12} color="#93C5FD" />
+                  <Text style={styles.obsRefreshText}>Atualizar</Text>
+                </>
+              )}
+            </TouchableOpacity>
+          </View>
+
+          <View style={styles.obsMetricsGrid}>
+            <View style={styles.obsMetricBox}>
+              <Text style={styles.obsMetricLabel}>API GATEWAY</Text>
+              <Text
+                style={[
+                  styles.obsMetricVal,
+                  { color: bffHealth?.status === 'OPERATIONAL' ? '#4ADE80' : '#FBBF24' },
+                ]}
+              >
+                {bffHealth?.status || 'OFFLINE'}
+              </Text>
+            </View>
+            <View style={styles.obsMetricBox}>
+              <Text style={styles.obsMetricLabel}>POSTGRESQL</Text>
+              <Text
+                style={[
+                  styles.obsMetricVal,
+                  { color: bffHealth?.dbStatus === 'CONNECTED' ? '#4ADE80' : '#F87171' },
+                ]}
+              >
+                {bffHealth?.dbStatus || 'N/D'}
+              </Text>
+            </View>
+            <View style={styles.obsMetricBox}>
+              <Text style={styles.obsMetricLabel}>LATENCIA MEDIA</Text>
+              <Text style={styles.obsMetricVal}>
+                {bffHealth
+                  ? `${bffHealth.avgLatencyMs} ms`
+                  : clientLatencyMs
+                    ? `${clientLatencyMs} ms`
+                    : '-'}
+              </Text>
+            </View>
+            <View style={styles.obsMetricBox}>
+              <Text style={styles.obsMetricLabel}>P95 / SUCESSO</Text>
+              <Text style={styles.obsMetricVal}>
+                {bffHealth
+                  ? `${bffHealth.p95LatencyMs}ms (${bffHealth.successRatePercent}%)`
+                  : '-'}
+              </Text>
+            </View>
+          </View>
+
+          <Text selectable style={styles.obsTraceLine} numberOfLines={1}>
+            Ultimo trace_id:{' '}
+            {bffHealth?.lastTraceId || getLastResponseTraceInfo().traceId || 'aguardando requisicao'}
+          </Text>
+
+          <TouchableOpacity
+            style={styles.auditShortcutBtn}
+            onPress={() => navigation.navigate('AuditReports')}
+            activeOpacity={0.8}
+          >
+            <ShieldAuditIcon size={15} color="#93C5FD" />
+            <Text style={styles.auditShortcutText}>
+              Abrir Painel de Auditoria & Relatorios SLA (PDF / CSV)
+            </Text>
+          </TouchableOpacity>
         </View>
 
         {/* 3. Segurança da Sessão e Armazenamento */}
@@ -624,6 +735,13 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
         </View>
       </ScrollView>
 
+      <MultiCloudConnectModal
+        visible={Boolean(connectModalProvider)}
+        provider={connectModalProvider}
+        onClose={() => setConnectModalProvider(null)}
+        onConnect={handleMultiCloudConnect}
+      />
+
       <Toast message={toastMessage} onDismiss={() => setToastMessage(null)} />
     </SafeAreaView>
   );
@@ -636,7 +754,79 @@ const styles = StyleSheet.create({
   },
   container: {
     padding: 16,
-    paddingBottom: 32,
+    paddingBottom: 110,
+  },
+  obsHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  obsRefreshBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: '#1A2230',
+    borderWidth: 1,
+    borderColor: '#2E3A4E',
+    borderRadius: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
+  obsRefreshText: {
+    color: '#93C5FD',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  obsMetricsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 10,
+  },
+  obsMetricBox: {
+    width: '48%',
+    backgroundColor: '#12161E',
+    borderWidth: 1,
+    borderColor: '#242B37',
+    borderRadius: 8,
+    padding: 10,
+  },
+  obsMetricLabel: {
+    color: '#64748B',
+    fontSize: 9.5,
+    fontWeight: '800',
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+  },
+  obsMetricVal: {
+    color: '#E2E8F0',
+    fontSize: 13,
+    fontWeight: '800',
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    marginTop: 3,
+  },
+  obsTraceLine: {
+    color: '#94A3B8',
+    fontSize: 10.5,
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    marginBottom: 12,
+  },
+  auditShortcutBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: '#172030',
+    borderWidth: 1,
+    borderColor: '#2B3B55',
+    borderRadius: 8,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+  },
+  auditShortcutText: {
+    color: '#BFDBFE',
+    fontSize: 12,
+    fontWeight: '700',
   },
   header: {
     marginBottom: 16,

@@ -23,6 +23,7 @@ import {
   PinIcon,
   TrashIcon,
 } from './common/AppIcons';
+import { OperationalControlsBar } from './OperationalControlsBar';
 
 interface InstanceActionSheetProps {
   visible: boolean;
@@ -127,6 +128,13 @@ export const InstanceActionSheet: React.FC<InstanceActionSheetProps> = ({
               </Text>
             </View>
           </View>
+
+          {/* Controles Operacionais de Ciclo de Vida (US16: Iniciar / Reiniciar / Parar) */}
+          <OperationalControlsBar
+            instance={instance}
+            onShowToast={onShowToast}
+            compact
+          />
 
           {/* Ações Rápidas */}
           <View style={styles.actionsList}>

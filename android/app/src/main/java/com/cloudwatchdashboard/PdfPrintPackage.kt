@@ -9,7 +9,10 @@ import com.facebook.react.uimanager.ViewManager
 
 class PdfPrintPackage : ReactPackage {
     override fun createNativeModules(reactContext: ReactApplicationContext): List<NativeModule> {
-        return listOf(PdfPrintModule(reactContext))
+        return listOf(
+            PdfPrintModule(reactContext),
+            NotificationBridgeModule(reactContext)
+        )
     }
 
     override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<View, ReactShadowNode<*>>> {

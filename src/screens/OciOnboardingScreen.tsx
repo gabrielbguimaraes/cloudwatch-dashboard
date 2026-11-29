@@ -38,6 +38,7 @@ import {
   OciPairingStatusPayload,
 } from '../services/telemetryRepository';
 import { CloudLogo } from '../components/CloudLogo';
+import { MultiCloudConnectModal } from '../components/MultiCloudConnectModal';
 import {
   CopyIcon,
   MailSendIcon,
@@ -137,6 +138,7 @@ export function parseOciConfigBlock(rawText: string): {
 // ============================================================================
 export const ConnectCloudsIntroScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
   const { masterUser, cloudAccounts, linkCloudProvider, clearJustRegistered } = useAuth();
+  const [introConnectProvider, setIntroConnectProvider] = useState<'AWS' | 'GCP' | null>(null);
   const isOciConnected = Boolean(cloudAccounts.OCI?.isConfigured);
   const isAwsConnected = Boolean(cloudAccounts.AWS?.isConfigured);
   const isGcpConnected = Boolean(cloudAccounts.GCP?.isConfigured);
@@ -147,22 +149,8 @@ export const ConnectCloudsIntroScreen: React.FC<{ navigation: any }> = ({ naviga
     navigation.replace('MainTabs');
   };
 
-  const handleQuickConnectSimProvider = async (provider: 'AWS' | 'GCP') => {
-    await linkCloudProvider(
-      provider,
-      provider === 'AWS'
-        ? {
-            accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
-            secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
-            region: 'us-east-1',
-          }
-        : {
-            projectId: 'cloudwatch-gcp-prod-3940',
-            clientEmail: 'telemetry-sa@cloudwatch-gcp-prod.iam.gserviceaccount.com',
-            region: 'southamerica-east1',
-          },
-      false
-    );
+  const handleQuickConnectSimProvider = (provider: 'AWS' | 'GCP') => {
+    setIntroConnectProvider(provider);
   };
 
   return (
@@ -268,6 +256,13 @@ export const ConnectCloudsIntroScreen: React.FC<{ navigation: any }> = ({ naviga
           </Text>
         </TouchableOpacity>
       </ScrollView>
+
+      <MultiCloudConnectModal
+        visible={Boolean(introConnectProvider)}
+        provider={introConnectProvider}
+        onClose={() => setIntroConnectProvider(null)}
+        onConnect={(prov, creds, bio) => linkCloudProvider(prov, creds, bio)}
+      />
     </SafeAreaView>
   );
 };

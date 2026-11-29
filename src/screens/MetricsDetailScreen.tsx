@@ -40,6 +40,7 @@ import {
   RefreshCwIcon,
 } from '../components/common/AppIcons';
 import { SerialConsoleModal } from '../components/SerialConsoleModal';
+import { OperationalControlsBar } from '../components/OperationalControlsBar';
 import { Toast } from '../components/common/Toast';
 import { CLOUD_PALETTES } from '../theme/tokens';
 import { SLA_CRITICAL_THRESHOLD } from '../config/env';
@@ -604,10 +605,17 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
             {activeInstance.ocid || activeInstance.id}
           </Text>
           <Text style={styles.hostSpecsLine}>
-            {meta.shape || '—'} • {activeInstance.region || '—'} • IP:{' '}
-            {meta.publicIp || meta.privateIp || '—'}
+            {meta.shape || '-'} | {activeInstance.region || '-'} | IP:{' '}
+            {meta.publicIp || meta.privateIp || '-'}
           </Text>
         </View>
+
+        {/* Controles Operacionais Remotos (US16: START / REBOOT / STOP com Step-Up) */}
+        <OperationalControlsBar
+          instance={activeInstance}
+          onShowToast={(msg) => setToastMessage(msg)}
+          onActionCompleted={() => setReloadTick((n) => n + 1)}
+        />
 
         {/* Gráfico Real do OCI Monitoring (1h / 24h / 7d) */}
         <View style={styles.chartCard}>
@@ -1201,7 +1209,7 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
             />
             {logSearchQuery.length > 0 && (
               <TouchableOpacity onPress={() => setLogSearchQuery('')}>
-                <Text style={styles.clearSearchText}>✕</Text>
+                <Text style={styles.clearSearchText}>Limpar</Text>
               </TouchableOpacity>
             )}
           </View>
@@ -1296,7 +1304,7 @@ const styles = StyleSheet.create({
   },
   container: {
     padding: 18,
-    paddingBottom: 40,
+    paddingBottom: 110,
   },
   navBar: {
     flexDirection: 'row',

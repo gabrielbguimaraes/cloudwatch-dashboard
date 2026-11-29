@@ -1,10 +1,10 @@
 /**
- * CloudWatch Dashboard - Contexto Global de Nuvem (CloudContext)
- * Fase 3:
- *  - 100% conectado aos dados reais da OCI via TelemetryRepository (LIVE_OCI | CACHE)
- *  - Modo simulacao permanentemente desligado (isSimulationMode = false, zero chamadas a simulationService)
- *  - Isolamento estrito por usuario no aparelho (limpa estado/pins ao trocar de usuario ou deslogar)
- *  - Nuvens independentes: exibe apenas provedores realmente conectados pelo usuario autenticado.
+ * CloudWatch Dashboard - Contexto Global Multi-Cloud (CloudContext)
+ * Sprint 3:
+ *  - Unifica instancias de todos os provedores conectados pelo usuario (OCI + AWS + GCP)
+ *  - Suporta filtro "Todos" ('ALL') com recalculo automatico de KPIs globais
+ *  - Executa acoes remotas de ciclo de vida (START, STOP, REBOOT) com feedback haptico e auditoria
+ *  - Sincroniza contagem de alertas nao lidos e notificacoes nativas Android em foreground
  */
 
 import React, {
@@ -16,15 +16,26 @@ import React, {
   useCallback,
   ReactNode,
 } from 'react';
+import { Vibration } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type {
   CloudResource,
   CloudProvider,
   CloudAccount,
   AlertIncident,
+  LifecycleState,
 } from '../types';
 import { useAuth } from './AuthContext';
-import { telemetryRepository, TelemetrySource } from '../services/telemetryRepository';
+import {
+  telemetryRepository,
+  TelemetrySource,
+  InstanceLifecycleAction,
+} from '../services/telemetryRepository';
+import {
+  startForegroundAlertSync,
+  stopForegroundAlertSync,
+  syncAndNotifyPendingAlerts,
+} from '../services/notificationService';
 
 const getPinnedStorageKey = (userId: string) => `@cloudwatch:pinned_resources:${userId}`;
 
@@ -37,10 +48,12 @@ interface CloudContextData {
   activeProvider: CloudProvider;
   connectedProviders: CloudProvider[];
   activeAccount: CloudAccount;
-  isSimulationMode: false;
+  isSimulationMode: boolean;
   timeRange: '1h' | '24h' | '7d';
   selectedResource: CloudResource | null;
   activeIncidents: AlertIncident[];
+  unreadAlertsCount: number;
+  pendingActionsByInstance: Record<string, LifecycleState | undefined>;
   kpis: {
     total: number;
     healthy: number;
@@ -51,6 +64,7 @@ interface CloudContextData {
   isLoading: boolean;
   lastUpdated: string;
   telemetrySource: TelemetrySource;
+  providerSources: Partial<Record<CloudProvider, TelemetrySource>>;
   isLiveCloud: boolean;
   isOfflineCache: boolean;
   cachedAtHHmm: string | null;
@@ -62,8 +76,14 @@ interface CloudContextData {
   setTimeRange: (range: '1h' | '24h' | '7d') => void;
   setSelectedResource: (resource: CloudResource | null) => void;
   refreshMetrics: (forceRefresh?: boolean) => Promise<void>;
+  refreshAlertsCount: () => Promise<void>;
+  setUnreadAlertsCount: React.Dispatch<React.SetStateAction<number>>;
   togglePin: (resourceId: string) => void;
   isResourcePinned: (resourceId: string) => boolean;
+  executeLifecycleAction: (
+    instance: CloudResource,
+    action: InstanceLifecycleAction
+  ) => Promise<{ ok: boolean; message: string; simulated?: boolean }>;
   simulateLoadSpike: (resourceId: string) => Promise<void>;
   mitigateAnomaly: (resourceId: string) => Promise<{ ok: boolean; message: string }>;
   provisionInstance: (targetProvider?: CloudProvider) => Promise<CloudResource | null>;
@@ -89,17 +109,30 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
   const [timeRange, setTimeRange] = useState<'1h' | '24h' | '7d'>('24h');
   const [selectedResource, setSelectedResource] = useState<CloudResource | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [lastUpdated, setLastUpdated] = useState<string>('—');
+  const [lastUpdated, setLastUpdated] = useState<string>('-');
   const [telemetrySource, setTelemetrySource] = useState<TelemetrySource>('LIVE_OCI');
+  const [providerSources, setProviderSources] = useState<
+    Partial<Record<CloudProvider, TelemetrySource>>
+  >({});
   const [isOfflineCache, setIsOfflineCache] = useState<boolean>(false);
   const [cachedAtHHmm, setCachedAtHHmm] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [policyHint, setPolicyHint] = useState<string | null>(null);
+  const [unreadAlertsCount, setUnreadAlertsCount] = useState<number>(0);
+  const [pendingActionsByInstance, setPendingActionsByInstance] = useState<
+    Record<string, LifecycleState | undefined>
+  >({});
 
-  const activeProvider: CloudProvider =
-    connectedProviders.includes(authActiveProvider)
-      ? authActiveProvider
-      : connectedProviders[0] || 'OCI';
+  const activeProvider: CloudProvider = connectedProviders.includes(authActiveProvider)
+    ? authActiveProvider
+    : connectedProviders[0] || 'OCI';
+
+  // Sincroniza filtro selecionado quando provedor ativo muda
+  useEffect(() => {
+    if (selectedProvider !== 'ALL' && !connectedProviders.includes(selectedProvider)) {
+      setSelectedProvider(connectedProviders.length > 1 ? 'ALL' : activeProvider);
+    }
+  }, [connectedProviders, activeProvider, selectedProvider]);
 
   const activeAccount: CloudAccount = useMemo(() => {
     const cfg = cloudAccounts[activeProvider];
@@ -108,7 +141,7 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
       name: cfg?.tenancyName || cfg?.accountIdentifier || `Conta ${activeProvider}`,
       provider: activeProvider,
       defaultRegion: cfg?.region || 'sa-saopaulo-1',
-      isSimulationMode: false,
+      isSimulationMode: cfg?.authMode === 'DEMO',
       createdAt: cfg?.lastSyncedAt || new Date().toISOString(),
       updatedAt: cfg?.lastSyncedAt || new Date().toISOString(),
     };
@@ -117,6 +150,7 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
   // Limpa completamente o estado em memoria ao deslogar ou trocar de usuario no aparelho
   useEffect(() => {
     if (!isAuthenticated || !masterUser?.id) {
+      stopForegroundAlertSync();
       setResources([]);
       setSelectedResource(null);
       setPinnedResourceIds([]);
@@ -125,7 +159,10 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
       setSyncError(null);
       setPolicyHint(null);
       setTelemetrySource('LIVE_OCI');
-      setLastUpdated('—');
+      setProviderSources({});
+      setUnreadAlertsCount(0);
+      setPendingActionsByInstance({});
+      setLastUpdated('-');
       return;
     }
 
@@ -141,12 +178,19 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
       }
     })();
 
+    const cleanupAlerts = startForegroundAlertSync(masterUser.id, (count) => {
+      if (!cancelled) {
+        setUnreadAlertsCount(count);
+      }
+    });
+
     return () => {
       cancelled = true;
+      cleanupAlerts();
     };
   }, [isAuthenticated, masterUser?.id]);
 
-  const fetchRealResources = useCallback(
+  const fetchAllConnectedResources = useCallback(
     async (forceRefresh = false) => {
       if (!isAuthenticated || !masterUser?.id) {
         setResources([]);
@@ -154,7 +198,7 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
         return;
       }
 
-      if (connectedProviders.length === 0 || !connectedProviders.includes(activeProvider)) {
+      if (connectedProviders.length === 0) {
         setResources([]);
         setSelectedResource(null);
         setSyncError(null);
@@ -162,6 +206,7 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
         setIsOfflineCache(false);
         setCachedAtHHmm(null);
         setTelemetrySource('LIVE_OCI');
+        setProviderSources({});
         setIsLoading(false);
         return;
       }
@@ -170,45 +215,83 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
       setSyncError(null);
 
       try {
-        const repoRes = await telemetryRepository.getInstances(
-          masterUser.id,
-          activeProvider,
-          activeOciAccountId,
-          forceRefresh
+        const results = await Promise.all(
+          connectedProviders.map(async (prov) => {
+            const res = await telemetryRepository.getInstances(
+              masterUser.id,
+              prov,
+              prov === 'OCI' ? activeOciAccountId : null,
+              forceRefresh
+            );
+            return { provider: prov, res };
+          })
         );
 
-        setTelemetrySource(repoRes.source);
-        setIsOfflineCache(repoRes.source === 'CACHE');
-        setCachedAtHHmm(repoRes.cachedAtHHmm || null);
-        setPolicyHint(repoRes.hint || null);
-        setSyncError(repoRes.error || null);
+        const merged: CloudResource[] = [];
+        const sourcesMap: Partial<Record<CloudProvider, TelemetrySource>> = {};
+        let ociHint: string | null = null;
+        let ociErr: string | null = null;
+        let anyCache = false;
+        let latestCachedHHmm: string | null = null;
 
-        setResources(repoRes.data);
+        for (const { provider, res } of results) {
+          sourcesMap[provider] = res.source;
+          merged.push(...res.data);
+          if (res.source === 'CACHE') {
+            anyCache = true;
+            if (res.cachedAtHHmm) latestCachedHHmm = res.cachedAtHHmm;
+          }
+          if (provider === 'OCI') {
+            if (res.hint) ociHint = res.hint;
+            if (res.error) ociErr = res.error;
+          }
+        }
+
+        setProviderSources(sourcesMap);
+        const primarySource: TelemetrySource =
+          selectedProvider !== 'ALL' && sourcesMap[selectedProvider]
+            ? sourcesMap[selectedProvider]!
+            : sourcesMap[activeProvider] || 'LIVE_OCI';
+
+        setTelemetrySource(primarySource);
+        setIsOfflineCache(anyCache && primarySource === 'CACHE');
+        setCachedAtHHmm(latestCachedHHmm);
+        setPolicyHint(ociHint);
+        setSyncError(ociErr);
+
+        setResources(merged);
         setSelectedResource((prev) => {
-          if (repoRes.data.length === 0) return null;
+          if (merged.length === 0) return null;
           if (prev) {
-            const match = repoRes.data.find((r) => r.id === prev.id);
+            const match = merged.find((r) => r.id === prev.id);
             if (match) return match;
           }
-          return repoRes.data[0];
+          return merged[0];
         });
 
         const hhmm =
-          repoRes.cachedAtHHmm ||
+          latestCachedHHmm ||
           new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
         setLastUpdated(hhmm);
       } catch (err: any) {
-        setSyncError(err?.message || 'Não foi possível sincronizar instâncias da Oracle Cloud.');
+        setSyncError(err?.message || 'Nao foi possivel sincronizar instancias multi-cloud.');
       } finally {
         setIsLoading(false);
       }
     },
-    [isAuthenticated, masterUser?.id, connectedProviders, activeProvider, activeOciAccountId]
+    [
+      isAuthenticated,
+      masterUser?.id,
+      connectedProviders,
+      activeProvider,
+      selectedProvider,
+      activeOciAccountId,
+    ]
   );
 
   useEffect(() => {
-    fetchRealResources(false);
-  }, [fetchRealResources]);
+    fetchAllConnectedResources(false);
+  }, [fetchAllConnectedResources]);
 
   const isProviderConnected = useCallback(
     (provider: CloudProvider): boolean => connectedProviders.includes(provider),
@@ -216,15 +299,30 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
   );
 
   const filteredResources = useMemo(() => {
-    if (!connectedProviders.includes(activeProvider)) return [];
-    return resources.filter((r) => r.provider === activeProvider);
-  }, [resources, activeProvider, connectedProviders]);
+    const decorated = resources
+      .filter((r) => connectedProviders.includes(r.provider))
+      .map((r) => {
+        const pendingState = pendingActionsByInstance[r.id];
+        if (!pendingState) return r;
+        return {
+          ...r,
+          lifecycleState: pendingState,
+        };
+      });
+
+    if (selectedProvider === 'ALL') {
+      return decorated;
+    }
+    if (!connectedProviders.includes(selectedProvider)) {
+      return [];
+    }
+    return decorated.filter((r) => r.provider === selectedProvider);
+  }, [resources, selectedProvider, connectedProviders, pendingActionsByInstance]);
 
   const pinnedResources = useMemo(() => {
     return filteredResources.filter((r) => pinnedResourceIds.includes(r.id));
   }, [filteredResources, pinnedResourceIds]);
 
-  // Incidentes derivados EXCLUSIVAMENTE do estado real das VMs da conta conectada
   const activeIncidents: AlertIncident[] = useMemo(() => {
     return filteredResources
       .filter((r) => r.status === 'CRITICAL' || r.status === 'WARNING')
@@ -235,7 +333,7 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
         const val = isCpuHigh ? cpu! : typeof mem === 'number' ? mem : 0;
         return {
           id: `real-inc-${r.id}`,
-          ruleId: 'oci-monitoring-threshold',
+          ruleId: 'multicloud-monitoring-threshold',
           resourceId: r.id,
           resourceName: r.name,
           provider: r.provider,
@@ -246,8 +344,8 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
           status: 'ACTIVE',
           message:
             r.status === 'CRITICAL'
-              ? `Utilização elevada detectada em ${r.name} (${val.toFixed(1)}%).`
-              : `Atenção operacional em ${r.name} (${val.toFixed(1)}%).`,
+              ? `Utilizacao elevada detectada em ${r.name} (${val.toFixed(1)}%).`
+              : `Atencao operacional em ${r.name} (${val.toFixed(1)}%).`,
         };
       });
   }, [filteredResources, lastUpdated]);
@@ -288,19 +386,94 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
   };
 
   const refreshMetrics = async (forceRefresh = true): Promise<void> => {
-    await fetchRealResources(forceRefresh);
+    await fetchAllConnectedResources(forceRefresh);
+  };
+
+  const refreshAlertsCount = useCallback(async (): Promise<void> => {
+    if (!masterUser?.id) return;
+    await syncAndNotifyPendingAlerts(masterUser.id, setUnreadAlertsCount);
+  }, [masterUser?.id]);
+
+  const executeLifecycleAction = async (
+    instance: CloudResource,
+    action: InstanceLifecycleAction
+  ): Promise<{ ok: boolean; message: string; simulated?: boolean }> => {
+    const transitionalState: LifecycleState =
+      action === 'START' ? 'STARTING' : action === 'STOP' ? 'STOPPING' : 'PROVISIONING';
+
+    setPendingActionsByInstance((prev) => ({
+      ...prev,
+      [instance.id]: transitionalState,
+    }));
+
+    try {
+      const res = await telemetryRepository.executeInstanceLifecycleAction({
+        provider: instance.provider,
+        instanceId: instance.ocid || instance.id,
+        instanceName: instance.name,
+        action,
+        accountId: instance.provider === 'OCI' ? activeOciAccountId : null,
+      });
+
+      if (res.ok) {
+        Vibration.vibrate(40);
+        const finalState: LifecycleState =
+          action === 'STOP'
+            ? 'STOPPED'
+            : ((res.lifecycleState as LifecycleState) || 'RUNNING');
+
+        setResources((prev) =>
+          prev.map((item) =>
+            item.id === instance.id
+              ? {
+                  ...item,
+                  lifecycleState: finalState,
+                  status: finalState === 'STOPPED' ? 'OFFLINE' : 'HEALTHY',
+                  metricsSummary:
+                    finalState === 'STOPPED'
+                      ? { ...item.metricsSummary, cpuPercent: 0, memoryPercent: 0 }
+                      : item.metricsSummary,
+                }
+              : item
+          )
+        );
+        setSelectedResource((prev) =>
+          prev && prev.id === instance.id
+            ? {
+                ...prev,
+                lifecycleState: finalState,
+                status: finalState === 'STOPPED' ? 'OFFLINE' : 'HEALTHY',
+              }
+            : prev
+        );
+        // Sincroniza inventario real em segundo plano
+        fetchAllConnectedResources(true).catch(() => {});
+      }
+
+      return {
+        ok: res.ok,
+        message: res.message,
+        simulated: res.simulated,
+      };
+    } finally {
+      setPendingActionsByInstance((prev) => {
+        const copy = { ...prev };
+        delete copy[instance.id];
+        return copy;
+      });
+    }
   };
 
   const simulateLoadSpike = async (resourceId: string): Promise<void> => {
     telemetryRepository.triggerLoadSpike(resourceId);
-    await fetchRealResources(false);
+    await fetchAllConnectedResources(false);
   };
 
   const mitigateAnomaly = async (
     resourceId: string
   ): Promise<{ ok: boolean; message: string }> => {
     const res = await telemetryRepository.mitigateRootCause(resourceId);
-    await fetchRealResources(false);
+    await fetchAllConnectedResources(false);
     return { ok: res.ok, message: res.message };
   };
 
@@ -316,16 +489,16 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
         prov === 'OCI'
           ? 'sa-saopaulo-1'
           : prov === 'AWS'
-          ? 'us-east-1'
-          : 'southamerica-east1',
+            ? 'us-east-1'
+            : 'southamerica-east1-b',
     });
-    await fetchRealResources(false);
+    await fetchAllConnectedResources(false);
     return created.instance || null;
   };
 
   const deleteInstance = async (resourceId: string): Promise<void> => {
     await telemetryRepository.deleteInstance(resourceId);
-    await fetchRealResources(false);
+    await fetchAllConnectedResources(false);
   };
 
   return (
@@ -339,32 +512,44 @@ export const CloudProviderComponent: React.FC<{ children: ReactNode }> = ({ chil
         activeProvider,
         connectedProviders,
         activeAccount,
-        isSimulationMode: false,
+        isSimulationMode: telemetrySource === 'SIMULATION',
         timeRange,
         selectedResource,
         activeIncidents,
+        unreadAlertsCount,
+        pendingActionsByInstance,
         kpis,
         isLoading,
         lastUpdated,
         telemetrySource,
-        isLiveCloud: telemetrySource === 'LIVE_OCI' || telemetrySource === 'SIMULATION',
+        providerSources,
+        isLiveCloud:
+          telemetrySource === 'LIVE_OCI' ||
+          telemetrySource === 'LIVE_AWS' ||
+          telemetrySource === 'LIVE_GCP',
         isOfflineCache,
         cachedAtHHmm,
         syncError,
         policyHint,
         setProviderFilter: (p) => {
           setSelectedProvider(p);
-          if (p !== 'ALL') switchActiveProvider(p);
+          if (p !== 'ALL') {
+            switchActiveProvider(p);
+          }
         },
         setActiveProvider: (p) => {
+          setSelectedProvider(p);
           switchActiveProvider(p);
         },
         isProviderConnected,
         setTimeRange,
         setSelectedResource,
         refreshMetrics,
+        refreshAlertsCount,
+        setUnreadAlertsCount,
         togglePin,
         isResourcePinned,
+        executeLifecycleAction,
         simulateLoadSpike,
         mitigateAnomaly,
         provisionInstance,

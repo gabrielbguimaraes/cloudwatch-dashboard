@@ -37,7 +37,12 @@ function createInMemoryPgPool() {
     refresh_tokens: [],
     cloud_accounts: [],
     oci_pairing_sessions: [],
+    audit_logs: [],
+    alert_rules: [],
+    alert_events: [],
+    device_tokens: [],
   };
+  let autoIdSeq = 1;
 
   async function executeQuery(sqlRaw, params = []) {
     const sql = sqlRaw.replace(/\s+/g, ' ').trim();
@@ -254,11 +259,19 @@ function createInMemoryPgPool() {
       return { rows: [], rowCount: s ? 1 : 0 };
     }
 
-    // cloud_accounts: select & insert & delete
+    if (sql === 'SELECT 1 AS ok;' || sql === 'SELECT 1;') {
+      return { rows: [{ ok: 1 }], rowCount: 1 };
+    }
+
+    // cloud_accounts: select & insert & update & delete
     if (sql.includes('FROM cloud_accounts') && sql.includes('WHERE master_user_id = $1')) {
       let list = tables.cloud_accounts.filter((a) => a.master_user_id === params[0]);
       if (sql.includes("provider = 'OCI'")) {
         list = list.filter((a) => a.provider === 'OCI');
+      } else if (sql.includes("provider = 'AWS'")) {
+        list = list.filter((a) => a.provider === 'AWS');
+      } else if (sql.includes("provider = 'GCP'")) {
+        list = list.filter((a) => a.provider === 'GCP');
       }
       if (sql.includes('AND account_identifier = $2')) {
         list = list.filter((a) => a.account_identifier === params[1]);
@@ -274,6 +287,36 @@ function createInMemoryPgPool() {
     }
 
     if (sql.startsWith('INSERT INTO cloud_accounts')) {
+      if (sql.includes("VALUES ($1, $2, 'AWS'") || sql.includes("VALUES ($1, $2, 'GCP'")) {
+        const provider = sql.includes("'AWS'") ? 'AWS' : 'GCP';
+        const [
+          id,
+          master_user_id,
+          auth_mode,
+          account_identifier,
+          tenancy_name,
+          region,
+          subscribed_regions,
+          encrypted_credentials,
+        ] = params;
+        const row = {
+          id,
+          master_user_id,
+          provider,
+          auth_mode,
+          account_identifier,
+          tenancy_name,
+          region,
+          subscribed_regions: JSON.parse(subscribed_regions || '[]'),
+          permission_status: 'OK',
+          encrypted_credentials,
+          biometrics_enabled: false,
+          created_at: new Date(),
+        };
+        tables.cloud_accounts.push(row);
+        return { rows: [row], rowCount: 1 };
+      }
+
       const isIpMode = sql.includes("'INSTANCE_PRINCIPAL'");
       const [
         id,
@@ -303,6 +346,20 @@ function createInMemoryPgPool() {
       return { rows: [row], rowCount: 1 };
     }
 
+    if (sql.startsWith('UPDATE cloud_accounts SET auth_mode = $1, account_identifier = $2')) {
+      const [auth_mode, account_identifier, tenancy_name, region, subscribed_regions, encrypted_credentials, id, uid] = params;
+      const target = tables.cloud_accounts.find((a) => a.id === id && a.master_user_id === uid);
+      if (target) {
+        target.auth_mode = auth_mode;
+        target.account_identifier = account_identifier;
+        target.tenancy_name = tenancy_name;
+        target.region = region;
+        target.subscribed_regions = JSON.parse(subscribed_regions || '[]');
+        target.encrypted_credentials = encrypted_credentials;
+      }
+      return { rows: target ? [target] : [], rowCount: target ? 1 : 0 };
+    }
+
     if (sql.startsWith('DELETE FROM cloud_accounts WHERE id = $1 AND master_user_id = $2')) {
       const idx = tables.cloud_accounts.findIndex(
         (a) => a.id === params[0] && a.master_user_id === params[1]
@@ -310,6 +367,164 @@ function createInMemoryPgPool() {
       if (idx === -1) return { rows: [], rowCount: 0 };
       const [removed] = tables.cloud_accounts.splice(idx, 1);
       return { rows: [{ id: removed.id }], rowCount: 1 };
+    }
+
+    if (sql.startsWith('DELETE FROM cloud_accounts WHERE master_user_id = $1 AND provider = $2')) {
+      const before = tables.cloud_accounts.length;
+      const deleted = tables.cloud_accounts.filter(
+        (a) => a.master_user_id === params[0] && a.provider === params[1]
+      );
+      tables.cloud_accounts = tables.cloud_accounts.filter(
+        (a) => !(a.master_user_id === params[0] && a.provider === params[1])
+      );
+      return { rows: deleted.map((d) => ({ id: d.id })), rowCount: before - tables.cloud_accounts.length };
+    }
+
+    // audit_logs
+    if (sql.startsWith('INSERT INTO audit_logs')) {
+      const [user_id, provider, instance_id, instance_name, action, status, details, trace_id] = params;
+      const row = {
+        id: autoIdSeq++,
+        user_id,
+        provider,
+        instance_id,
+        instance_name,
+        action,
+        status,
+        details,
+        trace_id,
+        created_at: new Date(),
+      };
+      tables.audit_logs.unshift(row);
+      return { rows: [row], rowCount: 1 };
+    }
+
+    if (sql.includes('COUNT(*)::int AS total FROM audit_logs WHERE user_id = $1')) {
+      const total = tables.audit_logs.filter((l) => l.user_id === params[0]).length;
+      return { rows: [{ total }], rowCount: 1 };
+    }
+
+    if (sql.includes('FROM audit_logs WHERE user_id = $1')) {
+      let list = tables.audit_logs.filter((l) => l.user_id === params[0]);
+      if (sql.includes('AND provider = $2')) {
+        list = list.filter((l) => l.provider === params[1]);
+        list = list.slice(params[3] || 0, (params[3] || 0) + (params[2] || 30));
+      } else {
+        list = list.slice(params[2] || 0, (params[2] || 0) + (params[1] || 30));
+      }
+      return { rows: list, rowCount: list.length };
+    }
+
+    // alert_rules
+    if (sql.startsWith('INSERT INTO alert_rules')) {
+      const [user_id, provider, metric, threshold, enabled] = params;
+      const row = {
+        id: autoIdSeq++,
+        user_id,
+        provider,
+        metric,
+        threshold,
+        enabled,
+        created_at: new Date(),
+      };
+      tables.alert_rules.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+
+    if (sql.includes('FROM alert_rules WHERE user_id = $1 AND metric = $2 AND provider = $3')) {
+      const found = tables.alert_rules.find(
+        (r) => r.user_id === params[0] && r.metric === params[1] && r.provider === params[2]
+      );
+      return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
+    }
+
+    if (sql.startsWith('UPDATE alert_rules')) {
+      if (params.length === 4) {
+        const [threshold, enabled, id, user_id] = params;
+        const target = tables.alert_rules.find((r) => r.id === id && r.user_id === user_id);
+        if (target) {
+          target.threshold = threshold;
+          target.enabled = enabled;
+        }
+        return { rows: target ? [target] : [], rowCount: target ? 1 : 0 };
+      }
+      const [provider, metric, threshold, enabled, id, user_id] = params;
+      const target = tables.alert_rules.find((r) => r.id === id && r.user_id === user_id);
+      if (target) {
+        target.provider = provider;
+        target.metric = metric;
+        target.threshold = threshold;
+        target.enabled = enabled;
+      }
+      return { rows: target ? [target] : [], rowCount: target ? 1 : 0 };
+    }
+
+    if (sql.includes('FROM alert_rules WHERE user_id = $1')) {
+      const list = tables.alert_rules.filter((r) => r.user_id === params[0]);
+      return { rows: list, rowCount: list.length };
+    }
+
+    // alert_events
+    if (sql.startsWith('INSERT INTO alert_events')) {
+      let severity = 'CRITICAL';
+      let title;
+      let message;
+      if (sql.includes("'CRITICAL'")) {
+        title = params[4];
+        message = params[5];
+      } else {
+        severity = params[4];
+        title = params[5];
+        message = params[6];
+      }
+      const row = {
+        id: autoIdSeq++,
+        user_id: params[0],
+        provider: params[1],
+        instance_id: params[2],
+        instance_name: params[3],
+        severity,
+        title,
+        message,
+        acknowledged: false,
+        created_at: new Date(),
+      };
+      tables.alert_events.unshift(row);
+      return { rows: [row], rowCount: 1 };
+    }
+
+    if (sql.includes('COUNT(*)::int AS total FROM alert_events WHERE user_id = $1')) {
+      const total = tables.alert_events.filter(
+        (e) => e.user_id === params[0] && e.severity === 'CRITICAL'
+      ).length;
+      return { rows: [{ total }], rowCount: 1 };
+    }
+
+    if (sql.includes('FROM alert_events WHERE user_id = $1')) {
+      const list = tables.alert_events.filter((e) => e.user_id === params[0]);
+      return { rows: list, rowCount: list.length };
+    }
+
+    if (sql.startsWith('UPDATE alert_events SET acknowledged = TRUE')) {
+      const target = tables.alert_events.find(
+        (e) => e.id === Number(params[0]) && e.user_id === params[1]
+      );
+      if (target) target.acknowledged = true;
+      return { rows: target ? [target] : [], rowCount: target ? 1 : 0 };
+    }
+
+    // device_tokens
+    if (sql.startsWith('INSERT INTO device_tokens')) {
+      const [user_id, token, platform] = params;
+      const existing = tables.device_tokens.find((d) => d.user_id === user_id && d.token === token);
+      if (existing) {
+        existing.platform = platform;
+        existing.updated_at = new Date();
+        return { rows: [existing], rowCount: 1 };
+      }
+      const row = { id: autoIdSeq++, user_id, token, platform, updated_at: new Date() };
+      tables.device_tokens.push(row);
+      return { rows: [row], rowCount: 1 };
     }
 
     return { rows: [], rowCount: 0 };
@@ -736,8 +951,149 @@ async function runTests() {
     assert.strictEqual(injectionJson.code, 'INVALID_CONTAINER_NAME');
     console.log('  ✓ Bloqueio estrito de caracteres inválidos em /api/telemetry/containers/:name/restart aprovado.');
 
+    // 8. Sprint 3 — Multi-Cloud (US14 AWS + US15 GCP), Ciclo de Vida (US16), Alertas (US17), Auditoria/SLA (US18) e Observabilidade
+    console.log('\n8. Verificando módulos da Sprint 3 (AWS, GCP, Start/Stop/Reboot, Alertas, Auditoria e Observabilidade):');
+
+    // 8.1 AWS Connect + Instances + Metrics
+    const awsConnRes = await fetch(`${baseUrl}/api/aws/connect`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        mode: 'DEMO',
+        region: 'sa-east-1',
+      }),
+    });
+    assert.strictEqual(awsConnRes.status, 200, 'POST /api/aws/connect deve retornar 200');
+    assert.ok(awsConnRes.headers.get('x-trace-id'), 'Header x-trace-id deve estar presente');
+    assert.ok(awsConnRes.headers.get('x-response-time-ms'), 'Header x-response-time-ms deve estar presente');
+
+    const awsInstRes = await fetch(`${baseUrl}/api/aws/instances`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    const awsInstJson = await awsInstRes.json();
+    assert.strictEqual(awsInstJson.success, true);
+    assert.ok(Array.isArray(awsInstJson.instances) && awsInstJson.instances.length >= 1);
+    const awsFirstId = awsInstJson.instances[0].id;
+    console.log(`  ✓ AWS conectada e normalizada (${awsInstJson.instances.length} instâncias EC2).`);
+
+    // 8.2 GCP Connect + Instances
+    const gcpConnRes = await fetch(`${baseUrl}/api/gcp/connect`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        projectId: 'cloudwatch-fatec-prd',
+        zone: 'southamerica-east1-b',
+        mode: 'DEMO',
+      }),
+    });
+    assert.strictEqual(gcpConnRes.status, 200, 'POST /api/gcp/connect deve retornar 200');
+
+    const gcpInstRes = await fetch(`${baseUrl}/api/gcp/instances`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    const gcpInstJson = await gcpInstRes.json();
+    assert.strictEqual(gcpInstJson.success, true);
+    assert.ok(Array.isArray(gcpInstJson.instances) && gcpInstJson.instances.length >= 1);
+    console.log(`  ✓ GCP conectado e normalizado (${gcpInstJson.instances.length} instâncias Compute Engine).`);
+
+    // 8.3 Ação remota STOP e START com gravação em audit_logs (US16)
+    const stopRes = await fetch(
+      `${baseUrl}/api/instances/AWS/${encodeURIComponent(awsFirstId)}/action`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          action: 'STOP',
+          instanceName: 'aws-ec2-api-gateway-prd',
+        }),
+      }
+    );
+    assert.strictEqual(stopRes.status, 200, 'POST /api/instances/AWS/:id/action (STOP) deve retornar 200');
+    const stopJson = await stopRes.json();
+    assert.strictEqual(stopJson.lifecycleState, 'STOPPED');
+    assert.ok(stopJson.traceId, 'Resposta da ação deve retornar traceId');
+    console.log('  ✓ Ciclo de vida remoto (STOP -> STOPPED) executado com sucesso.');
+
+    // 8.4 Regras de Alerta + Disparo de Teste + Ack (US17)
+    const rulesRes = await fetch(`${baseUrl}/api/alerts/rules`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    const rulesJson = await rulesRes.json();
+    assert.strictEqual(rulesJson.success, true);
+    assert.ok(rulesJson.rules.length >= 3, 'Regras padrão de CPU, MEMORY e STATUS devem existir');
+
+    const testAlertRes = await fetch(`${baseUrl}/api/alerts/test`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        provider: 'OCI',
+        instanceName: 'vnic-sidebrain-prd',
+      }),
+    });
+    assert.strictEqual(testAlertRes.status, 201, 'POST /api/alerts/test deve criar evento 201');
+    const testAlertJson = await testAlertRes.json();
+    const createdAlertId = testAlertJson.alert.id;
+
+    const ackRes = await fetch(`${baseUrl}/api/alerts/${createdAlertId}/ack`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.strictEqual(ackRes.status, 200, 'PATCH /api/alerts/:id/ack deve retornar 200');
+    const ackJson = await ackRes.json();
+    assert.strictEqual(ackJson.alert.acknowledged, true);
+    console.log('  ✓ Motor de regras de alerta, disparo crítico e reconhecimento (ACK) aprovados.');
+
+    // 8.5 Trilha de Auditoria, SLA Summary e Observabilidade (US18 & Módulo 6)
+    await fetch(`${baseUrl}/api/audit/export-event`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ format: 'CSV', provider: 'AWS' }),
+    });
+
+    const auditLogsRes = await fetch(`${baseUrl}/api/audit/logs?provider=ALL`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    const auditLogsJson = await auditLogsRes.json();
+    assert.strictEqual(auditLogsJson.success, true);
+    assert.ok(
+      auditLogsJson.logs.some((l) => l.action === 'STOP') &&
+        auditLogsJson.logs.some((l) => l.action === 'EXPORT_REPORT'),
+      'Trilha audit_logs deve conter ações STOP e EXPORT_REPORT com trace_id'
+    );
+
+    const slaRes = await fetch(`${baseUrl}/api/audit/sla-summary`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    const slaJson = await slaRes.json();
+    assert.strictEqual(slaJson.success, true);
+    assert.ok(typeof slaJson.globalSlaPercent === 'number');
+
+    const obsRes = await fetch(`${baseUrl}/api/observability/health`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    const obsJson = await obsRes.json();
+    assert.strictEqual(obsJson.success, true);
+    assert.strictEqual(obsJson.dbStatus, 'CONNECTED');
+    assert.ok(obsJson.sampleWindowSize > 0);
+    console.log('  ✓ Auditoria (audit_logs), resumo SLA Multi-Cloud e /api/observability/health aprovados.');
+
     console.log('\n==============================================================');
-    console.log('✅ TODOS OS TESTES DE SEGURANÇA E OCI SDK PASSARAM COM SUCESSO!');
+    console.log('TODOS OS TESTES DE SEGURANCA, MULTI-CLOUD E SPRINT 3 PASSARAM!');
     console.log('==============================================================\n');
   } finally {
     await new Promise((resolve) => server.close(resolve));

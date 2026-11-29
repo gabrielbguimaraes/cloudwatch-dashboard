@@ -442,3 +442,105 @@ export const MoreHorizontalIcon: React.FC<IconProps> = ({ size = 16, color = '#9
   </Svg>
 );
 
+/**
+ * Icone de Iniciar Instancia (Play)
+ */
+export const PlayIcon: React.FC<IconProps> = ({ size = 14, color = '#4ADE80' }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M7 5.5V18.5L18.5 12L7 5.5Z"
+      fill={color}
+      stroke={color}
+      strokeWidth="1.5"
+      strokeLinejoin="round"
+    />
+  </Svg>
+);
+
+/**
+ * Icone de Parar Instancia (Stop Square)
+ */
+export const StopSquareIcon: React.FC<IconProps> = ({ size = 14, color = '#F87171' }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Rect
+      x="6"
+      y="6"
+      width="12"
+      height="12"
+      rx="2"
+      fill={color}
+    />
+  </Svg>
+);
+
+/**
+ * Icone de Sino (Alertas Inteligentes US17)
+ */
+export const BellIcon: React.FC<IconProps> = ({ size = 18, color = '#E8EAED', focused }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M18 8A6 6 0 0 0 6 8C6 15 3 17 3 17H21C21 17 18 15 18 8Z"
+      stroke={color}
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      fill={focused ? color : 'none'}
+      fillOpacity={focused ? 0.22 : 0}
+    />
+    <Path
+      d="M13.73 21A2 2 0 0 1 10.27 21"
+      stroke={color}
+      strokeWidth="2"
+      strokeLinecap="round"
+    />
+  </Svg>
+);
+
+/**
+ * Icone de Trilha de Auditoria & Relatorios SLA (US18)
+ */
+export const ShieldAuditIcon: React.FC<IconProps> = ({ size = 18, color = '#93C5FD', focused }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M12 2L4 5.5V11.5C4 16.8 7.4 21.5 12 22.8C16.6 21.5 20 16.8 20 11.5V5.5L12 2Z"
+      stroke={color}
+      strokeWidth="2"
+      strokeLinejoin="round"
+      fill={focused ? color : 'none'}
+      fillOpacity={focused ? 0.22 : 0}
+    />
+    <Path
+      d="M8.5 11.5H15.5M8.5 15H13"
+      stroke={color}
+      strokeWidth="2"
+      strokeLinecap="round"
+    />
+  </Svg>
+);
+
+/**
+ * Icone de Pulso de Observabilidade / Saude BFF
+ */
+export const ActivityPulseIcon: React.FC<IconProps> = ({ size = 16, color = '#34D399' }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M22 12H18L15 20L9 4L6 12H2"
+      stroke={color}
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </Svg>
+);
+
+/**
+ * Icone de Planilha CSV
+ */
+export const TableCsvIcon: React.FC<IconProps> = ({ size = 15, color = '#6EE7B7' }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Rect x="3" y="4" width="18" height="16" rx="2.5" stroke={color} strokeWidth="2" />
+    <Path d="M3 10H21M9 10V20M15 10V20" stroke={color} strokeWidth="1.8" />
+  </Svg>
+);
+
+
