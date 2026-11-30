@@ -114,6 +114,75 @@ export interface CloudAccountConnection {
   createdAt?: string;
 }
 
+export interface FinOpsProviderCost {
+  provider: CloudProvider;
+  instanceCount: number;
+  monthlyUsd: number;
+  freeTier: boolean;
+  tierLabel: string;
+}
+
+export interface FinOpsEstimateItem {
+  id: string;
+  name: string;
+  provider: CloudProvider;
+  shape: string;
+  region: string;
+  lifecycleState: string;
+  monthlyUsd: number;
+  tier: string;
+  freeTier: boolean;
+}
+
+export interface FinOpsEstimateSummary {
+  currency: string;
+  hoursPerMonth: number;
+  totalMonthlyUsd: number;
+  providers: Record<CloudProvider, FinOpsProviderCost>;
+  items: FinOpsEstimateItem[];
+}
+
+export interface DockerHubStatusPayload {
+  connected: boolean;
+  username: string | null;
+  updatedAt?: string | null;
+}
+
+export interface DockerHubRepositoryItem {
+  name: string;
+  namespace: string;
+  description: string;
+  pullCount: number;
+  starCount: number;
+  lastUpdated: string | null;
+  isPrivate: boolean;
+  repositoryType?: string;
+}
+
+export interface DockerHubImageTag {
+  name: string;
+  fullSize: number;
+  lastUpdated: string | null;
+  tagStatus: string;
+  images: Array<{
+    architecture: string;
+    os: string;
+    digest: string | null;
+    size: number;
+  }>;
+}
+
+export interface DockerHubAccessToken {
+  uuid: string;
+  tokenLabel: string;
+  scopes: string[];
+  isActive: boolean;
+  createdAt: string | null;
+  lastUsed: string | null;
+  expiresAt: string | null;
+  token?: string | null;
+}
+
 export interface TimeSeriesPoint {
   timestamp: string;
   value: number;
@@ -1836,6 +1905,216 @@ class TelemetryRepository {
       clientLatencyMs: null,
       error: res.data ? (res.data as any).error : res.error,
     };
+  }
+
+  // ==========================================================================
+  // 12. SPRINT 3 — FINOPS ESTIMATIVA DE CUSTOS & DOCKER HUB API v2
+  // ==========================================================================
+  async getFinOpsEstimate(): Promise<FinOpsEstimateSummary | null> {
+    const res = await httpClient.get<FinOpsEstimateSummary & { success: boolean }>(
+      '/finops/estimate',
+      10000
+    );
+    if (res.ok && res.data?.success) {
+      return res.data;
+    }
+    return null;
+  }
+
+  async getDockerHubStatus(): Promise<{ ok: boolean; data?: DockerHubStatusPayload; error?: string }> {
+    const res = await httpClient.get<DockerHubStatusPayload & { success: boolean }>(
+      '/dockerhub/status',
+      8000
+    );
+    if (res.ok && res.data?.success) {
+      return { ok: true, data: res.data };
+    }
+    return { ok: false, error: res.error };
+  }
+
+  async connectDockerHub(
+    username: string,
+    secret: string
+  ): Promise<{ ok: boolean; username?: string; authMode?: string; error?: string }> {
+    const res = await httpClient.post<{
+      success: boolean;
+      username?: string;
+      authMode?: string;
+      error?: string;
+    }>('/dockerhub/connect', { username, secret }, 12000);
+
+    if (res.ok && res.data?.success) {
+      return { ok: true, username: res.data.username, authMode: res.data.authMode };
+    }
+    return { ok: false, error: res.data?.error || res.error || 'Falha ao conectar Docker Hub.' };
+  }
+
+  async disconnectDockerHub(): Promise<{ ok: boolean; error?: string }> {
+    const res = await httpClient.delete<{ success: boolean }>('/dockerhub/disconnect', 8000);
+    return { ok: Boolean(res.ok && res.data?.success), error: res.error };
+  }
+
+  async getDockerHubRepositories(username?: string): Promise<{
+    ok: boolean;
+    username?: string;
+    authenticated?: boolean;
+    repositories: DockerHubRepositoryItem[];
+    error?: string;
+  }> {
+    const path = username?.trim()
+      ? `/dockerhub/repositories/${encodeURIComponent(username.trim())}`
+      : '/dockerhub/repositories';
+    const res = await httpClient.get<{
+      success: boolean;
+      username?: string;
+      authenticated?: boolean;
+      repositories?: DockerHubRepositoryItem[];
+      error?: string;
+    }>(path, 12000);
+
+    if (res.ok && res.data?.success) {
+      return {
+        ok: true,
+        username: res.data.username,
+        authenticated: Boolean(res.data.authenticated),
+        repositories: Array.isArray(res.data.repositories) ? res.data.repositories : [],
+      };
+    }
+
+    return {
+      ok: false,
+      repositories: [],
+      error: res.data?.error || res.error || 'Nao foi possivel listar repositorios Docker Hub.',
+    };
+  }
+
+  async createDockerHubRepository(params: {
+    name: string;
+    description?: string;
+    isPrivate?: boolean;
+  }): Promise<{ ok: boolean; repository?: DockerHubRepositoryItem; error?: string }> {
+    const res = await httpClient.post<{
+      success: boolean;
+      repository?: DockerHubRepositoryItem;
+      error?: string;
+    }>('/dockerhub/repositories', params, 12000);
+
+    if (res.ok && res.data?.success && res.data.repository) {
+      return { ok: true, repository: res.data.repository };
+    }
+    return { ok: false, error: res.data?.error || res.error || 'Falha ao criar repositorio.' };
+  }
+
+  async getDockerHubTags(
+    namespace: string,
+    repo: string
+  ): Promise<{ ok: boolean; tags: DockerHubImageTag[]; error?: string }> {
+    const res = await httpClient.get<{
+      success: boolean;
+      tags?: DockerHubImageTag[];
+      error?: string;
+    }>(
+      `/dockerhub/repositories/${encodeURIComponent(namespace)}/${encodeURIComponent(repo)}/tags`,
+      12000
+    );
+
+    if (res.ok && res.data?.success) {
+      return { ok: true, tags: Array.isArray(res.data.tags) ? res.data.tags : [] };
+    }
+    return { ok: false, tags: [], error: res.data?.error || res.error || 'Falha ao listar tags.' };
+  }
+
+  async deleteDockerHubTag(
+    namespace: string,
+    repo: string,
+    tag: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await httpClient.delete<{ success: boolean; error?: string }>(
+      `/dockerhub/repositories/${encodeURIComponent(namespace)}/${encodeURIComponent(
+        repo
+      )}/tags/${encodeURIComponent(tag)}`,
+      12000
+    );
+    if (res.ok && res.data?.success) {
+      return { ok: true };
+    }
+    return { ok: false, error: res.data?.error || res.error || 'Falha ao excluir tag.' };
+  }
+
+  async getDockerHubAccessTokens(): Promise<{
+    ok: boolean;
+    tokens: DockerHubAccessToken[];
+    code?: string;
+    error?: string;
+  }> {
+    const res = await httpClient.get<{
+      success: boolean;
+      tokens?: DockerHubAccessToken[];
+      code?: string;
+      error?: string;
+    }>('/dockerhub/access-tokens', 12000);
+
+    if (res.ok && res.data?.success) {
+      return {
+        ok: true,
+        tokens: Array.isArray(res.data.tokens) ? res.data.tokens : [],
+      };
+    }
+    return {
+      ok: false,
+      tokens: [],
+      code: res.data?.code || res.code,
+      error: res.data?.error || res.error || 'Falha ao listar chaves Docker Hub.',
+    };
+  }
+
+  async createDockerHubAccessToken(params: {
+    tokenLabel: string;
+    scopes: string[];
+    expiresAt?: string;
+  }): Promise<{ ok: boolean; token?: DockerHubAccessToken; code?: string; error?: string }> {
+    const res = await httpClient.post<{
+      success: boolean;
+      token?: DockerHubAccessToken;
+      code?: string;
+      error?: string;
+    }>('/dockerhub/access-tokens', params, 12000);
+
+    if (res.ok && res.data?.success && res.data.token) {
+      return { ok: true, token: res.data.token };
+    }
+    return {
+      ok: false,
+      code: res.data?.code || res.code,
+      error: res.data?.error || res.error || 'Falha ao criar chave de acesso.',
+    };
+  }
+
+  async updateDockerHubAccessToken(
+    uuid: string,
+    patch: { tokenLabel?: string; isActive?: boolean }
+  ): Promise<{ ok: boolean; token?: DockerHubAccessToken; error?: string }> {
+    const res = await httpClient.patch<{
+      success: boolean;
+      token?: DockerHubAccessToken;
+      error?: string;
+    }>(`/dockerhub/access-tokens/${encodeURIComponent(uuid)}`, patch, 12000);
+
+    if (res.ok && res.data?.success) {
+      return { ok: true, token: res.data.token };
+    }
+    return { ok: false, error: res.data?.error || res.error || 'Falha ao atualizar chave.' };
+  }
+
+  async deleteDockerHubAccessToken(uuid: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await httpClient.delete<{ success: boolean; error?: string }>(
+      `/dockerhub/access-tokens/${encodeURIComponent(uuid)}`,
+      12000
+    );
+    if (res.ok && res.data?.success) {
+      return { ok: true };
+    }
+    return { ok: false, error: res.data?.error || res.error || 'Falha ao revogar chave.' };
   }
 }
 

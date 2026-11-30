@@ -97,10 +97,10 @@ export const generateExecutiveReportHtml = (
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8" />
-  <title>CloudWatch Dashboard - Relatorio de Telemetria e SLA</title>
+  <title>CloudPocket - Relatorio de Telemetria e SLA</title>
 </head>
 <body>
-  <h1>CloudWatch Dashboard - Relatorio de Telemetria e SLA</h1>
+  <h1>CloudPocket - Relatorio de Telemetria e SLA</h1>
   <p>Emissao: ${dateFormatted} ${timeFormatted} | Auditor: ${auditor}</p>
   <p>Recurso: ${resource.name} (${resource.provider} - ${resource.region}) | Shape: ${shapeDisplay}</p>
   <p>Status: <span style="color:${statusColor}">${statusText}</span> | CPU: ${cpuDisplay} | RAM: ${memoryDisplay} | SLA: ${resource.availabilitySla}%</p>
@@ -117,7 +117,7 @@ export const printToFileAsync = async (options: PrintOptions): Promise<PrintResu
   }
 
   return {
-    uri: `file:///data/user/0/com.cloudwatchdashboard/cache/CloudWatch_Relatorio_${Date.now()}.pdf`,
+    uri: `file:///data/user/0/com.cloudwatchdashboard/cache/CloudPocket_Relatorio_${Date.now()}.pdf`,
   };
 };
 

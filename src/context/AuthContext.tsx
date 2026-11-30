@@ -60,6 +60,20 @@ interface AuthContextData {
     email: string,
     password: string
   ) => Promise<{ success: boolean; error?: string }>;
+  registerPasswordlessAccount: (
+    username: string,
+    email: string
+  ) => Promise<{ success: boolean; error?: string }>;
+  requestAccountRecovery: (identifier: string) => Promise<{
+    success: boolean;
+    deliveryHint?: string;
+    recoveryCode?: string;
+    error?: string;
+  }>;
+  confirmAccountRecovery: (
+    identifier: string,
+    code: string
+  ) => Promise<{ success: boolean; error?: string }>;
   refreshCloudAccounts: () => Promise<void>;
   linkCloudProvider: (
     provider: SupportedCloud,
@@ -464,6 +478,220 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   };
 
+  const sealPasswordlessSecretInKeychain = async (
+    identifier: string,
+    devId: string,
+    deviceSecret: string,
+    compactPayloadOverride?: string
+  ): Promise<boolean> => {
+    const compactPayload = compactPayloadOverride || `${devId}|${deviceSecret}`;
+    let sealed = false;
+    try {
+      await Keychain.setGenericPassword(identifier, compactPayload, {
+        service: PASSWORDLESS_KEYCHAIN_SERVICE,
+        accessControl: Keychain.ACCESS_CONTROL.BIOMETRY_ANY,
+        accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+      });
+      sealed = true;
+    } catch {
+      try {
+        await Keychain.setGenericPassword(identifier, compactPayload, {
+          service: PASSWORDLESS_KEYCHAIN_SERVICE,
+          accessControl: Keychain.ACCESS_CONTROL.BIOMETRY_ANY_OR_DEVICE_PASSCODE,
+          accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+        });
+        sealed = true;
+      } catch {
+        try {
+          await Keychain.setGenericPassword(identifier, compactPayload, {
+            service: PASSWORDLESS_KEYCHAIN_SERVICE,
+            accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+          });
+          sealed = true;
+        } catch {
+          sealed = false;
+        }
+      }
+    }
+
+    if (sealed) {
+      await AsyncStorage.setItem(
+        PASSWORDLESS_META_STORAGE_KEY,
+        JSON.stringify({
+          deviceId: devId,
+          identifier,
+        })
+      ).catch(() => {});
+      setPasswordlessDeviceId(devId);
+      setPasswordlessIdentifier(identifier);
+    }
+
+    return sealed;
+  };
+
+  /**
+   * Cadastro 100% Sem Senha com Biometria Nativa
+   */
+  const registerPasswordlessAccount = async (
+    username: string,
+    email: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const cleanUser = username.trim();
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanUser || !cleanEmail) {
+      return { success: false, error: 'Informe nome de usuario e e-mail.' };
+    }
+
+    const bioCheck = await verifyStepUpBiometrics('Confirmar biometria para criar conta CloudPocket');
+    if (bioCheck.cancelled) {
+      return { success: false, error: 'Confirmacao biometrica cancelada.' };
+    }
+
+    const generatedDeviceId =
+      passwordlessDeviceId ||
+      `cp-${Date.now().toString(36).slice(-6)}${Math.random().toString(16).slice(2, 8)}`;
+    const deviceName = Platform.OS === 'android' ? 'Android Biometric Device' : 'Mobile Device';
+
+    const previousUserId = masterUser?.id;
+    const remoteRes = await apiService.registerPasswordless({
+      username: cleanUser,
+      email: cleanEmail,
+      deviceId: generatedDeviceId,
+      deviceName,
+    });
+
+    if (
+      !remoteRes.success ||
+      !remoteRes.data?.user ||
+      !remoteRes.data?.accessToken ||
+      !remoteRes.data?.refreshToken
+    ) {
+      return {
+        success: false,
+        error: remoteRes.error || 'Nao foi possivel concluir o cadastro sem senha no servidor.',
+      };
+    }
+
+    await clearUserScopedLocalData(previousUserId);
+    await clearUserScopedLocalData(remoteRes.data.user.id);
+
+    const profile: MasterProfile = {
+      id: remoteRes.data.user.id,
+      username: remoteRes.data.user.username,
+      email: remoteRes.data.user.email,
+      role: remoteRes.data.user.role || 'USER',
+      createdAt: remoteRes.data.user.createdAt || new Date().toISOString(),
+    };
+
+    if (remoteRes.data.deviceSecret) {
+      await sealPasswordlessSecretInKeychain(
+        profile.username,
+        remoteRes.data.deviceId || generatedDeviceId,
+        remoteRes.data.deviceSecret
+      );
+    }
+
+    await saveAuthTokens(remoteRes.data.accessToken, remoteRes.data.refreshToken);
+    setAccessTokenState(remoteRes.data.accessToken);
+    await EncryptedStorage.setItem(STORAGE_KEY_MASTER_USER, JSON.stringify(profile));
+    await enrollBiometricMarker(profile.id);
+
+    setMasterUser(profile);
+    setJustRegistered(true);
+    setIsAuthenticated(true);
+
+    await loadAccountsForUser(profile.id).catch(() => {});
+
+    return { success: true };
+  };
+
+  /**
+   * Recuperacao de Acesso Sem Senha (Passo 1: gerar codigo; Passo 2: validar e reativar biometria)
+   */
+  const requestAccountRecovery = async (
+    identifier: string
+  ): Promise<{
+    success: boolean;
+    deliveryHint?: string;
+    recoveryCode?: string;
+    error?: string;
+  }> => {
+    const clean = identifier.trim();
+    if (!clean) {
+      return { success: false, error: 'Informe seu usuario ou e-mail.' };
+    }
+    const res = await apiService.requestAccountRecovery(clean);
+    if (!res.success || !res.data) {
+      return { success: false, error: res.error || 'Conta nao encontrada.' };
+    }
+    return {
+      success: true,
+      deliveryHint: res.data.deliveryHint,
+      recoveryCode: res.data.recoveryCode || res.data.devCode,
+    };
+  };
+
+  const confirmAccountRecovery = async (
+    identifier: string,
+    code: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const cleanIdent = identifier.trim();
+    const cleanCode = code.trim();
+    if (!cleanIdent || cleanCode.length < 6) {
+      return { success: false, error: 'Informe usuario/e-mail e codigo de 6 digitos.' };
+    }
+
+    const bioCheck = await verifyStepUpBiometrics('Reativar biometria CloudPocket neste aparelho');
+    if (bioCheck.cancelled) {
+      return { success: false, error: 'Confirmacao biometrica cancelada.' };
+    }
+
+    const generatedDeviceId =
+      passwordlessDeviceId ||
+      `cp-${Date.now().toString(36).slice(-6)}${Math.random().toString(16).slice(2, 8)}`;
+    const deviceName = Platform.OS === 'android' ? 'Android Biometric Device' : 'Mobile Device';
+
+    setIsLoading(true);
+    try {
+      const res = await apiService.confirmAccountRecovery({
+        identifier: cleanIdent,
+        code: cleanCode,
+        deviceId: generatedDeviceId,
+        deviceName,
+      });
+
+      if (!res.success || !res.data?.user || !res.data?.accessToken || !res.data?.refreshToken) {
+        setIsLoading(false);
+        return {
+          success: false,
+          error: res.error || 'Codigo de recuperacao invalido ou expirado.',
+        };
+      }
+
+      if (res.data.deviceSecret) {
+        await sealPasswordlessSecretInKeychain(
+          res.data.user.username,
+          res.data.deviceId || generatedDeviceId,
+          res.data.deviceSecret
+        );
+      }
+
+      await finalizeAuthenticatedSession(
+        res.data.user,
+        res.data.accessToken,
+        res.data.refreshToken
+      );
+      setIsLoading(false);
+      return { success: true };
+    } catch (err: any) {
+      setIsLoading(false);
+      return {
+        success: false,
+        error: err?.message || 'Falha ao reativar acesso biometrico.',
+      };
+    }
+  };
+
   /**
    * Cadastro de Conta no App (100% dependente do BFF; nunca cria conta local falsa)
    */
@@ -656,28 +884,12 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       const compactPayload = `${enrollRes.data.deviceId}|${enrollRes.data.deviceSecret}`;
       const identifier = masterUser.username;
-
-      // Sela no Android Keystore protegido por biometria (payload ~80 bytes < 180 bytes)
-      let sealed = false;
-      try {
-        await Keychain.setGenericPassword(identifier, compactPayload, {
-          service: PASSWORDLESS_KEYCHAIN_SERVICE,
-          accessControl: Keychain.ACCESS_CONTROL.BIOMETRY_ANY,
-          accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
-        });
-        sealed = true;
-      } catch {
-        try {
-          await Keychain.setGenericPassword(identifier, compactPayload, {
-            service: PASSWORDLESS_KEYCHAIN_SERVICE,
-            accessControl: Keychain.ACCESS_CONTROL.BIOMETRY_ANY_OR_DEVICE_PASSCODE,
-            accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
-          });
-          sealed = true;
-        } catch {
-          sealed = false;
-        }
-      }
+      const sealed = await sealPasswordlessSecretInKeychain(
+        identifier,
+        enrollRes.data.deviceId,
+        enrollRes.data.deviceSecret,
+        compactPayload
+      );
 
       if (!sealed) {
         await apiService.revokePasswordlessDevice(enrollRes.data.deviceId).catch(() => {});
@@ -687,16 +899,6 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             'Biometria indisponivel ou nao cadastrada neste aparelho. Cadastre uma digital nas configuracoes do Android.',
         };
       }
-
-      await AsyncStorage.setItem(
-        PASSWORDLESS_META_STORAGE_KEY,
-        JSON.stringify({
-          deviceId: enrollRes.data.deviceId,
-          identifier,
-        })
-      );
-      setPasswordlessDeviceId(enrollRes.data.deviceId);
-      setPasswordlessIdentifier(identifier);
 
       return {
         success: true,
@@ -766,7 +968,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return {
           success: false,
           error:
-            'Login sem senha nao ativado neste aparelho. Entre com sua senha e ative em Conta > Seguranca Avancada.',
+            'Biometria nao vinculada a este aparelho. Use "Recuperar acesso" abaixo para reativar.',
         };
       }
 
@@ -783,8 +985,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         service: PASSWORDLESS_KEYCHAIN_SERVICE,
         authenticationPrompt: {
           title: 'Login sem Senha',
-          subtitle: 'CloudWatch Mobile',
-          description: 'Confirme sua biometria para assinar o desafio criptografico',
+          subtitle: 'CloudPocket',
+          description: 'Confirme sua biometria para acessar o CloudPocket',
           cancel: 'Cancelar',
         },
       }).catch(() => false as const);
@@ -949,9 +1151,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       const bioResult = await Keychain.getGenericPassword({
         service: BIOMETRIC_GATE_SERVICE,
         authenticationPrompt: {
-          title: 'Autenticação Biométrica',
-          subtitle: 'CloudWatch Dashboard',
-          description: 'Confirme sua identidade para retomar a sessão',
+          title: 'Autenticacao Biometrica',
+          subtitle: 'CloudPocket',
+          description: 'Confirme sua identidade para retomar a sessao',
           cancel: 'Cancelar',
         },
       }).catch(() => false as const);
@@ -1069,7 +1271,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             service: BIOMETRIC_GATE_SERVICE,
             authenticationPrompt: {
               title: `Biometria (${provider})`,
-              subtitle: 'CloudWatch',
+              subtitle: 'CloudPocket',
               description: `Confirmar digital para ${provider}`,
               cancel: 'Cancelar',
             },
@@ -1450,6 +1652,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         isLoading,
         session,
         registerMasterAccount,
+        registerPasswordlessAccount,
+        requestAccountRecovery,
+        confirmAccountRecovery,
         refreshCloudAccounts,
         linkCloudProvider,
         activateOwnerDemoAccount,

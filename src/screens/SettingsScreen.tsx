@@ -17,7 +17,6 @@ import {
   ScrollView,
   SafeAreaView,
   Alert,
-  Switch,
   Platform,
   ActivityIndicator,
 } from 'react-native';
@@ -34,6 +33,7 @@ import {
 } from '../components/common/AppIcons';
 import { MultiCloudConnectModal } from '../components/MultiCloudConnectModal';
 import { AdvancedSecurityCard } from '../components/AdvancedSecurityCard';
+import { DockerHubCard } from '../components/DockerHubCard';
 import { Toast } from '../components/common/Toast';
 import { CLOUD_PALETTES, NEUTRAL_THEME } from '../theme/tokens';
 import {
@@ -41,7 +41,6 @@ import {
   BffObservabilityHealth,
 } from '../services/telemetryRepository';
 import { getLastResponseTraceInfo } from '../services/apiClient';
-import type { SupportedCloud } from '../types/auth';
 
 export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
   const {
@@ -50,7 +49,6 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
     ociAccountsList,
     activeOciAccountId,
     setActiveOciAccountId,
-    toggleBiometrics,
     linkCloudProvider,
     unlinkCloudProvider,
     logoutMaster,
@@ -130,19 +128,10 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
     }
   };
 
-  const handleToggleBiometrics = async (cloud: SupportedCloud, currentVal: boolean) => {
-    const success = await toggleBiometrics(cloud, !currentVal);
-    if (success) {
-      setToastMessage(`Biometria ${!currentVal ? 'ativada' : 'desativada'} para ${cloud}`);
-    } else {
-      setToastMessage('Não foi possível alterar a biometria neste dispositivo');
-    }
-  };
-
   const handleDisconnectOci = (accountId?: string, label?: string) => {
     Alert.alert(
       'Desconectar Oracle Cloud (OCI)',
-      `Deseja remover ${label ? `"${label}"` : 'sua conta OCI'} do CloudWatch Dashboard?\n\nAs credenciais criptografadas serão apagadas imediatamente do servidor BFF.`,
+      `Deseja remover ${label ? `"${label}"` : 'sua conta OCI'} do CloudPocket?\n\nAs credenciais criptografadas serão apagadas imediatamente do servidor BFF.`,
       [
         { text: 'Cancelar', style: 'cancel' },
         {
@@ -389,25 +378,13 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
                 )}
 
                 <View style={styles.cloudControlsRow}>
-                  <View style={styles.biometricSwitchCol}>
-                    <Text style={styles.controlLabel}>Biometria</Text>
-                    <Switch
-                      value={Boolean(ociConfig.biometricsEnabled)}
-                      onValueChange={() =>
-                        handleToggleBiometrics('OCI', Boolean(ociConfig.biometricsEnabled))
-                      }
-                      trackColor={{ false: '#282E38', true: ociPalette.primary }}
-                      thumbColor={ociConfig.biometricsEnabled ? '#FFFFFF' : '#9AA0A6'}
-                    />
-                  </View>
-
                   <View style={styles.ociButtonsRight}>
                     <TouchableOpacity
                       style={styles.addAnotherOciBtn}
                       onPress={navigateToOciOnboarding}
                       activeOpacity={0.7}
                     >
-                      <Text style={styles.addAnotherOciText}>+ Adicionar</Text>
+                      <Text style={styles.addAnotherOciText}>+ Adicionar conta OCI</Text>
                     </TouchableOpacity>
 
                     {ociAccountsList.length === 0 && (
@@ -564,6 +541,9 @@ export const SettingsScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
             </View>
           </View>
         </View>
+
+        {/* 2.2. Docker Hub */}
+        <DockerHubCard onShowToast={(msg) => setToastMessage(msg)} />
 
         {/* 2.5. Sistema */}
         <View style={styles.card}>

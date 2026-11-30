@@ -19,25 +19,19 @@ import {
   ActivityIndicator,
   Platform,
 } from 'react-native';
-import { useAuth } from '../context/AuthContext';
 import { useCloud } from '../context/CloudContext';
 import {
   telemetryRepository,
   AlertEventItem,
   AlertRuleConfig,
 } from '../services/telemetryRepository';
-import {
-  displayCriticalAlertNotification,
-  markAlertAlreadyNotified,
-  requestAndroidNotificationPermission,
-} from '../services/notificationService';
-import { BellIcon, ActivityPulseIcon } from '../components/common/AppIcons';
+import { requestAndroidNotificationPermission } from '../services/notificationService';
+import { ActivityPulseIcon } from '../components/common/AppIcons';
 import { Toast } from '../components/common/Toast';
 import { NEUTRAL_THEME } from '../theme/tokens';
 
 export const AlertsScreen: React.FC = () => {
-  const { masterUser, activeProvider } = useAuth();
-  const { selectedResource, setUnreadAlertsCount } = useCloud();
+  const { setUnreadAlertsCount } = useCloud();
 
   const [alerts, setAlerts] = useState<AlertEventItem[]>([]);
   const [cpuThreshold, setCpuThreshold] = useState<number>(85);
@@ -48,7 +42,6 @@ export const AlertsScreen: React.FC = () => {
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
-  const [isTestingAlert, setIsTestingAlert] = useState<boolean>(false);
   const [isSavingRules, setIsSavingRules] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -124,29 +117,6 @@ export const AlertsScreen: React.FC = () => {
     }
   };
 
-  const handleTriggerTestNotification = async () => {
-    setIsTestingAlert(true);
-    try {
-      const targetRes = await telemetryRepository.triggerTestCriticalAlert({
-        provider: selectedResource?.provider || activeProvider,
-        instanceName: selectedResource?.name || 'vnic-sidebrain-prd',
-        instanceId: selectedResource?.ocid || selectedResource?.id,
-      });
-
-      if (masterUser?.id) {
-        markAlertAlreadyNotified(masterUser.id, targetRes.alert.id);
-      }
-
-      await displayCriticalAlertNotification(targetRes.alert);
-
-      setAlerts((prev) => [targetRes.alert, ...prev]);
-      setUnreadAlertsCount((prev) => prev + 1);
-      setToastMessage('Notificacao critica enviada para a barra do Android');
-    } finally {
-      setIsTestingAlert(false);
-    }
-  };
-
   const unreadCount = alerts.filter((a) => !a.acknowledged).length;
 
   const adjustValue = (current: number, delta: number) => {
@@ -181,22 +151,6 @@ export const AlertsScreen: React.FC = () => {
               <Text style={styles.unreadBadgeText}>{unreadCount} PENDENTES</Text>
             </View>
           </View>
-
-          <TouchableOpacity
-            style={styles.testAlertBtn}
-            onPress={handleTriggerTestNotification}
-            disabled={isTestingAlert}
-            activeOpacity={0.85}
-          >
-            {isTestingAlert ? (
-              <ActivityIndicator size="small" color="#FFFFFF" />
-            ) : (
-              <>
-                <BellIcon size={16} color="#FFFFFF" focused />
-                <Text style={styles.testAlertBtnText}>Testar alerta</Text>
-              </>
-            )}
-          </TouchableOpacity>
         </View>
 
         {/* REGRAS */}

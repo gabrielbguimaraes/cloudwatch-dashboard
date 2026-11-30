@@ -239,7 +239,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
         <ScrollView contentContainerStyle={styles.noCloudsContainer}>
           <View style={styles.noCloudsHeader}>
             <Text style={styles.welcomeLabel}>
-              {masterUser?.username || 'CloudWatch'}
+              {masterUser?.username || 'CloudPocket'}
             </Text>
             <Text style={styles.noCloudsTitle}>Conectar nuvem</Text>
           </View>

@@ -21,6 +21,7 @@ import {
   telemetryRepository,
   AuditLogRecord,
   SlaMultiCloudSummary,
+  FinOpsEstimateSummary,
 } from '../services/telemetryRepository';
 import {
   Print,
@@ -42,6 +43,7 @@ export const AuditReportsScreen: React.FC<{ navigation?: any }> = ({ navigation 
   const [providerFilter, setProviderFilter] = useState<'ALL' | CloudProvider>('ALL');
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
   const [slaSummary, setSlaSummary] = useState<SlaMultiCloudSummary | null>(null);
+  const [finopsSummary, setFinopsSummary] = useState<FinOpsEstimateSummary | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
@@ -49,15 +51,19 @@ export const AuditReportsScreen: React.FC<{ navigation?: any }> = ({ navigation 
 
   const loadAuditData = useCallback(async () => {
     try {
-      const [logsRes, summary] = await Promise.all([
+      const [logsRes, summary, finopsRes] = await Promise.all([
         telemetryRepository.getAuditLogs({ provider: providerFilter, limit: 50 }),
         telemetryRepository.getSlaSummary(),
+        telemetryRepository.getFinOpsEstimate(),
       ]);
       if (logsRes.ok) {
         setAuditLogs(logsRes.logs);
       }
       if (summary) {
         setSlaSummary(summary);
+      }
+      if (finopsRes) {
+        setFinopsSummary(finopsRes);
       }
     } finally {
       setIsLoading(false);
@@ -112,7 +118,7 @@ export const AuditReportsScreen: React.FC<{ navigation?: any }> = ({ navigation 
         action: 'EXPORT_REPORT',
         status: 'SUCCESS',
         traceId: `tr-${Date.now().toString(36)}`,
-        details: 'Relatorio PDF CloudWatch',
+        details: 'Relatorio PDF CloudPocket',
       },
     ];
   };
@@ -122,7 +128,7 @@ export const AuditReportsScreen: React.FC<{ navigation?: any }> = ({ navigation 
     try {
       const auditorLabel = masterUser
         ? `${masterUser.username} (${masterUser.email})`
-        : 'Auditor CloudWatch';
+        : 'Auditor CloudPocket';
 
       const pdfRes = await Print.printConsolidatedMultiCloudReportAsync({
         auditor: auditorLabel,
@@ -253,6 +259,55 @@ export const AuditReportsScreen: React.FC<{ navigation?: any }> = ({ navigation 
               </>
             )}
           </TouchableOpacity>
+        </View>
+
+        {/* FINOPS — CUSTO MENSAL ESTIMADO */}
+        <View style={styles.card}>
+          <View style={styles.finopsHeaderRow}>
+            <Text style={styles.sectionTag}>CUSTO MENSAL ESTIMADO</Text>
+            <View
+              style={[
+                styles.finopsTierPill,
+                (finopsSummary?.totalMonthlyUsd ?? 0) === 0
+                  ? styles.finopsPillFree
+                  : styles.finopsPillPaid,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.finopsPillText,
+                  { color: (finopsSummary?.totalMonthlyUsd ?? 0) === 0 ? '#86EFAC' : '#93C5FD' },
+                ]}
+              >
+                {(finopsSummary?.totalMonthlyUsd ?? 0) === 0 ? 'Always Free' : 'Estimativa 730h'}
+              </Text>
+            </View>
+          </View>
+
+          <Text style={styles.finopsTotalValue}>
+            {`US$ ${(finopsSummary?.totalMonthlyUsd ?? 0).toFixed(2).replace('.', ',')}`}
+          </Text>
+
+          <View style={styles.finopsProvidersList}>
+            {(['OCI', 'AWS', 'GCP'] as const).map((prov) => {
+              const pInfo = finopsSummary?.providers?.[prov];
+              const localCount = resources.filter((r) => r.provider === prov).length;
+              const count = pInfo?.instanceCount ?? localCount;
+              const usd = pInfo?.monthlyUsd ?? 0;
+              const tier = pInfo?.tierLabel || (count === 0 ? 'Sem recursos' : 'Free Tier');
+              return (
+                <View key={prov} style={styles.finopsProvRow}>
+                  <Text style={styles.finopsProvName}>{prov}</Text>
+                  <Text style={styles.finopsProvMeta}>
+                    {count} {count === 1 ? 'VM' : 'VMs'} • {tier}
+                  </Text>
+                  <Text style={styles.finopsProvCost}>
+                    {`US$ ${usd.toFixed(2).replace('.', ',')}`}
+                  </Text>
+                </View>
+              );
+            })}
+          </View>
         </View>
 
         {/* REGISTROS */}
@@ -553,6 +608,69 @@ const styles = StyleSheet.create({
   traceIdMono: {
     color: '#64748B',
     fontSize: 10,
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+  },
+  finopsHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 8,
+  },
+  finopsTierPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  finopsPillFree: {
+    backgroundColor: 'rgba(22, 163, 74, 0.14)',
+    borderColor: 'rgba(74, 222, 128, 0.35)',
+  },
+  finopsPillPaid: {
+    backgroundColor: 'rgba(37, 99, 235, 0.14)',
+    borderColor: 'rgba(96, 165, 250, 0.4)',
+  },
+  finopsPillText: {
+    fontSize: 10,
+    fontWeight: '800',
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+  },
+  finopsTotalValue: {
+    color: '#F1F5F9',
+    fontSize: 22,
+    fontWeight: '800',
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+    marginBottom: 12,
+  },
+  finopsProvidersList: {
+    gap: 8,
+  },
+  finopsProvRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#12161E',
+    borderWidth: 1,
+    borderColor: '#232A36',
+    borderRadius: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+  },
+  finopsProvName: {
+    color: '#E2E8F0',
+    fontSize: 11.5,
+    fontWeight: '800',
+    width: 44,
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+  },
+  finopsProvMeta: {
+    flex: 1,
+    color: '#94A3B8',
+    fontSize: 11.5,
+  },
+  finopsProvCost: {
+    color: '#86EFAC',
+    fontSize: 12,
+    fontWeight: '800',
     fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
   },
 });

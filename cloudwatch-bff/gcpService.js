@@ -495,14 +495,38 @@ async function getGcpInstanceMetrics(userId, instanceId, windowStr = '24h') {
         : 24 * 60 * 60 * 1000;
   const endIso = new Date().toISOString();
   const startIso = new Date(Date.now() - durationMs).toISOString();
+  const safeId = String(instanceId || '').trim().replace(/"/g, '');
+  const idPredicate = /^\d+$/.test(safeId)
+    ? `resource.labels.instance_id = "${safeId}"`
+    : `metric.labels.instance_name = "${safeId}"`;
   const filter = encodeURIComponent(
-    `metric.type="compute.googleapis.com/instance/cpu/utilization" AND (metric.labels.instance_name="${instanceId}" OR resource.labels.instance_id="${instanceId}")`
+    `metric.type = "compute.googleapis.com/instance/cpu/utilization" AND resource.type = "gce_instance" AND ${idPredicate}`
   );
   const monUrl = `https://monitoring.googleapis.com/v3/projects/${encodeURIComponent(
     ctx.projectId
   )}/timeSeries?filter=${filter}&interval.startTime=${startIso}&interval.endTime=${endIso}`;
-  const monRes = await client.request({ url: monUrl, method: 'GET', timeout: 10000 });
-  const seriesList = (monRes.data && monRes.data.timeSeries) || [];
+
+  let seriesList = [];
+  try {
+    const monRes = await client.request({ url: monUrl, method: 'GET', timeout: 10000 });
+    seriesList = (monRes.data && monRes.data.timeSeries) || [];
+  } catch (monErr) {
+    const status = Number(monErr?.response?.status || monErr?.status || 0);
+    if (status === 403 || status === 404) {
+      return {
+        source: 'LIVE_GCP',
+        fallback: false,
+        instanceId,
+        window: windowStr,
+        cpu: [],
+        memory: [],
+        currentCpu: null,
+        currentMemory: null,
+        slaThreshold: 85,
+      };
+    }
+    throw monErr;
+  }
 
   const points =
     seriesList.length > 0 && Array.isArray(seriesList[0].points)

@@ -543,4 +543,25 @@ export const TableCsvIcon: React.FC<IconProps> = ({ size = 15, color = '#6EE7B7'
   </Svg>
 );
 
+/**
+ * Icone Oficial Vetorial Docker Hub (Baleia Moby + Blocos de Container)
+ */
+export const DockerLogo: React.FC<{ size?: number }> = ({ size = 28 }) => (
+  <Svg width={size} height={size} viewBox="0 0 32 32" fill="none">
+    <Rect width="32" height="32" rx="8" fill="#0F1B2D" />
+    {/* Blocos de containers empilhados */}
+    <Rect x="8" y="12" width="3.5" height="3" rx="0.5" fill="#2496ED" />
+    <Rect x="12.2" y="12" width="3.5" height="3" rx="0.5" fill="#2496ED" />
+    <Rect x="16.4" y="12" width="3.5" height="3" rx="0.5" fill="#2496ED" />
+    <Rect x="12.2" y="8.2" width="3.5" height="3" rx="0.5" fill="#38BDF8" />
+    <Rect x="16.4" y="8.2" width="3.5" height="3" rx="0.5" fill="#38BDF8" />
+    {/* Corpo da baleia Docker */}
+    <Path
+      d="M5.5 16.2H22.2C23.5 16.2 24.4 15.6 25.1 14.3C24.5 13.4 24.7 12.1 25.5 11.4C26.4 12.2 26.8 13.5 26.5 14.8C27.5 14.9 28.4 15.2 29 15.8C28.3 16.9 27.1 17.5 25.7 17.6C24.2 21.6 20.4 24 14.8 24C9.5 24 5.5 20.8 5.5 16.2Z"
+      fill="#2496ED"
+    />
+    <Circle cx="21" cy="19" r="0.9" fill="#0F1B2D" />
+  </Svg>
+);
+
 

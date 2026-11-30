@@ -1,10 +1,12 @@
-# CloudWatch Mobile Dashboard
+![CloudPocket](docs/cloudpocket-banner.png)
+
+# CloudPocket — Multi-Cloud Operations & Telemetry
 
 **FATEC Sao Jose dos Campos — 4o Semestre de Desenvolvimento de Software Multiplataforma (DSM)**  
 **Aluno:** Joao Gabriel Barros Guimaraes (RA: 1461392411007)  
 **Orientacao:** Prof. Dr. Eng. Gerson Penha  
 
-Aplicativo Android nativo multiusuario (**1:N**) desenvolvido em **React Native + TypeScript** com **Backend-for-Frontend (BFF) em Node.js/Express + PostgreSQL**, projetado para monitoramento, operacao remota, alertas em tempo real e auditoria executiva de infraestruturas **Oracle Cloud Infrastructure (OCI)**, **Amazon Web Services (AWS)** e **Google Cloud Platform (GCP)**.
+Aplicativo Android nativo multiusuario (**1:N**) desenvolvido em **React Native + TypeScript** com **Backend-for-Frontend (BFF) em Node.js/Express + PostgreSQL**, projetado para autenticacao biometrica **100% sem senha (No-Password + TOTP 2FA)**, monitoramento, operacao remota, gestao **Docker Hub**, estimativa **FinOps** e auditoria executiva de infraestruturas **Oracle Cloud Infrastructure (OCI)**, **Amazon Web Services (AWS)** e **Google Cloud Platform (GCP)**.
 
 ---
 
@@ -12,25 +14,25 @@ Aplicativo Android nativo multiusuario (**1:N**) desenvolvido em **React Native 
 
 ```
 ┌───────────────────────────────────────────────────────────────────────────────────┐
-│                   APP ANDROID (React Native 0.74 + TypeScript + Kotlin)           │
+│                 CLOUDPOCKET APP (React Native 0.74 + TypeScript + Kotlin)         │
 │  ┌────────────────────┐ ┌────────────────────┐ ┌───────────────┐ ┌──────────────┐ │
-│  │ Painel Multi-Cloud │ │ Metricas & SSH     │ │ Alertas US17  │ │ Auditoria    │ │
-│  │ • Todos/OCI/AWS/GCP│ │ • Start/Stop/Reboot│ │ • Notifee +   │ │ • SLA Global │ │
-│  │ • KPIs unificados  │ │ • Step-Up Biometria│ │   Canal High  │ │ • PDF A4     │ │
+│  │ Painel Multi-Cloud │ │ Metricas & Docker  │ │ Alertas US17  │ │ Auditoria    │ │
+│  │ • Todos/OCI/AWS/GCP│ │ • Start/Stop/Reboot│ │ • Notifee +   │ │ • SLA & PDF  │ │
+│  │ • 100% No-Password │ │ • Docker Hub v2 API│ │   Canal High  │ │ • FinOps US$ │ │
 │  └─────────┬──────────┘ └─────────┬──────────┘ └───────┬───────┘ └──────┬───────┘ │
 │            └──────────────────────┴──────────┬─────────┴────────────────┘         │
 │                                              ▼                                    │
-│     apiClient (JWT 15m + Refresh 7d no Android Keystore + Captura x-trace-id)     │
+│     apiClient (JWT 15m + Refresh 7d no Android Keystore + HMAC-SHA256 Biometria)  │
 └──────────────────────────────────────────────┼────────────────────────────────────┘
                                                │ HTTPS / TLS (Caddy Reverse Proxy)
                                                ▼
 ┌───────────────────────────────────────────────────────────────────────────────────┐
-│              CLOUDWATCH BFF (Node.js + Express + PostgreSQL cloudwatch_db)        │
+│              CLOUDPOCKET BFF (Node.js + Express + PostgreSQL cloudwatch_db)       │
 │  • Seguranca: Helmet, CORS restrito, Rate Limit, Zod, Anti-SSRF, AES-256-GCM      │
-│  • Observabilidade: x-trace-id (UUID v4), x-response-time-ms, buffer p50/p95      │
-│  • Monitor Background (60s): avalia instancias vs alert_rules (cooldown 5 min)    │
-│  • Tabelas: master_users, refresh_tokens, cloud_accounts, oci_pairing_sessions,   │
-│             audit_logs, alert_rules, alert_events e device_tokens                 │
+│  • Auth: Cadastro/Login 100% Sem Senha, Recuperacao 2 etapas e 2FA TOTP (RFC6238) │
+│  • FinOps & Docker Hub: /api/finops/estimate + /api/dockerhub/* (Repos/Tags/PATs) │
+│  • Tabelas: master_users, biometric_devices, auth_challenges, cloud_accounts,     │
+│             dockerhub_accounts, audit_logs, alert_rules, alert_events             │
 └──────────────┬───────────────────────────────┬─────────────────────────────┬──────┘
                │ oci-* SDK                     │ @aws-sdk/client-ec2 & CW    │ OAuth2 GCE/Monitoring
                ▼                               ▼                             ▼
@@ -104,21 +106,28 @@ Todas as rotas autenticadas exigem `Authorization: Bearer <accessToken>` e retor
 | `GET /api/audit/sla-summary` | Consolida SLA %, total de recursos, incidentes criticos (24h) e acoes operacionais |
 | `POST /api/audit/export-event` | Registra evento `EXPORT_REPORT` (`PDF`) na trilha de auditoria |
 | `GET /api/observability/health` | Telemetria interna do BFF: status do PostgreSQL, taxa de sucesso, latencia media/p50/p95 e ultimo `trace_id` |
+| `POST /api/auth/register-passwordless` | Cadastro 100% sem senha vinculando biometria do aparelho (`biometric_devices`) |
+| `POST /api/auth/recovery/request` / `confirm` | Recuperacao de acesso sem senha em 2 etapas (codigo 6 digitos ou backup 2FA) |
 | `GET /api/auth/security-status` | Retorna status de Passwordless, 2FA (TOTP), dispositivos registrados e backup codes restantes |
 | `POST /api/auth/passwordless/enroll` / `DELETE /enroll/:deviceId` | Registra ou revoga dispositivo biometrico (segredo cifrado AES-256-GCM em `biometric_devices`) |
 | `POST /api/auth/passwordless/challenge` / `verify` | Fluxo Challenge-Response HMAC-SHA256 com `nonce` de uso unico (2 min, anti-replay) |
-| `POST /api/auth/2fa/setup` / `verify-setup` / `disable` | Configura TOTP RFC 6238 (chave Base32 copiavel + deep-link `otpauth://` + 6 backup codes) ou desativa 2FA |
-| `POST /api/auth/2fa/validate-login` | Conclui login (senha ou passwordless) validando `tempToken` (`scope=2fa_pending`) + TOTP ou backup code |
+| `POST /api/auth/2fa/setup` / `verify-setup` / `disable` | Configura TOTP RFC 6238 (issuer `CloudPocket`, Base32 + `otpauth://` + 6 backup codes) |
+| `POST /api/auth/2fa/validate-login` | Conclui login validando `tempToken` (`scope=2fa_pending`) + TOTP ou backup code |
+| `GET /api/dockerhub/status` / `POST /connect` / `DELETE /disconnect` | Vincula conta Docker Hub via `/v2/auth/token` (ou `/v2/users/login/`) com cofre AES-256-GCM |
+| `GET / POST /api/dockerhub/repositories` | Lista repositorios (publicos e privados) e cria novos repositorios Docker Hub |
+| `GET / DELETE /api/dockerhub/repositories/:ns/:repo/tags` | Lista tags/arquiteturas de imagens e remove tags autenticadas |
+| `GET / POST / PATCH / DELETE /api/dockerhub/access-tokens` | Gerencia Personal Access Tokens (PATs) do Docker Hub com selecao de escopos |
+| `GET /api/finops/estimate` | Calcula estimativa mensal de custos (`730h`, US$) por shape OCI/AWS/GCP e Free Tier |
 
 ---
 
 ## Atualizacao do PostgreSQL e Deploy na VM OCI
 
-Ao iniciar o BFF (`index.js`), a funcao `initDatabase()` aplica automaticamente (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` e `CREATE TABLE IF NOT EXISTS`) as tabelas da Sprint 3 (`audit_logs`, `alert_rules`, `alert_events`, `device_tokens`, `biometric_devices` e `auth_challenges`) e colunas TOTP/Passwordless em `master_users`:
+Ao iniciar o BFF (`index.js`), a funcao `initDatabase()` aplica automaticamente (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` e `CREATE TABLE IF NOT EXISTS`) todas as tabelas do **CloudPocket** (`audit_logs`, `alert_rules`, `alert_events`, `device_tokens`, `biometric_devices`, `auth_challenges` e `dockerhub_accounts`):
 
 ```bash
 cd ~/cloudwatch-bff
-# Sincronize package.json, index.js, ociClient.js, awsService.js, gcpService.js, fcmDispatcher.js e totpService.js
+# Sincronize package.json, index.js, ociClient.js, awsService.js, gcpService.js, fcmDispatcher.js, totpService.js e dockerhubService.js
 npm install --omit=dev
 pm2 restart cloudwatch-api
 ```

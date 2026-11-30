@@ -59,7 +59,7 @@ class PdfPrintModule(private val reactContext: ReactApplicationContext) : ReactC
                 isFakeBoldText = true
                 isAntiAlias = true
             }
-            canvas.drawText("CloudWatch Dashboard - Relatorio de Telemetria e SLA", 28f, 44f, titlePaint)
+            canvas.drawText("CloudPocket - Relatorio de Telemetria e SLA", 28f, 44f, titlePaint)
 
             val subTitlePaint = Paint().apply {
                 color = Color.parseColor("#38BDF8")
@@ -217,7 +217,7 @@ class PdfPrintModule(private val reactContext: ReactApplicationContext) : ReactC
             }
             canvas.drawText("1. A instancia analisada opera em conformidade com as politicas corporativas de governanca multi-cloud.", 38f, 418f, conclPaint)
             canvas.drawText("2. Nivel de servico (SLA) registrado dentro dos parametros aceitaveis de disponibilidade continua.", 38f, 438f, conclPaint)
-            canvas.drawText("3. Relatorio digital emitido pelo CloudWatch Dashboard (Sprint 3) com chancela tecnica de auditoria.", 38f, 458f, conclPaint)
+            canvas.drawText("3. Relatorio digital emitido pelo CloudPocket (Sprint 3) com chancela tecnica de auditoria.", 38f, 458f, conclPaint)
 
             val footerPaint = Paint().apply {
                 color = Color.parseColor("#94A3B8")
@@ -229,12 +229,12 @@ class PdfPrintModule(private val reactContext: ReactApplicationContext) : ReactC
                 strokeWidth = 0.8f
             }
             canvas.drawLine(28f, 790f, 567f, 790f, dividerPaint)
-            canvas.drawText("CloudWatch Dashboard - FATEC Sao Jose dos Campos (4o DSM) - Prof. Dr. Eng. Gerson Penha", 28f, 808f, footerPaint)
+            canvas.drawText("CloudPocket - FATEC Sao Jose dos Campos (4o DSM) - Prof. Dr. Eng. Gerson Penha", 28f, 808f, footerPaint)
             canvas.drawText("Pagina 1 de 1 - Formato A4 Corporativo", 410f, 808f, footerPaint)
 
             document.finishPage(page)
 
-            val fileName = "CloudWatch_Relatorio_${System.currentTimeMillis()}.pdf"
+            val fileName = "CloudPocket_Relatorio_${System.currentTimeMillis()}.pdf"
             val outputFile = File(reactContext.cacheDir, fileName)
             FileOutputStream(outputFile).use { fos ->
                 document.writeTo(fos)
@@ -258,7 +258,7 @@ class PdfPrintModule(private val reactContext: ReactApplicationContext) : ReactC
     @ReactMethod
     fun printConsolidatedReportAsync(options: ReadableMap, promise: Promise) {
         try {
-            val auditor = if (options.hasKey("auditor")) options.getString("auditor") ?: "Auditor CloudWatch" else "Auditor CloudWatch"
+            val auditor = if (options.hasKey("auditor")) options.getString("auditor") ?: "Auditor CloudPocket" else "Auditor CloudPocket"
             val globalSla = if (options.hasKey("globalSla")) options.getString("globalSla") ?: "99.95%" else "99.95%"
             val ociSla = if (options.hasKey("ociSla")) options.getString("ociSla") ?: "N/D" else "N/D"
             val awsSla = if (options.hasKey("awsSla")) options.getString("awsSla") ?: "N/D" else "N/D"
@@ -291,7 +291,7 @@ class PdfPrintModule(private val reactContext: ReactApplicationContext) : ReactC
                 textSize = 9f
                 isAntiAlias = true
             }
-            canvas.drawText("CloudWatch Dashboard - Relatorio Consolidado Multi-Cloud", 28f, 38f, titlePaint)
+            canvas.drawText("CloudPocket - Relatorio Consolidado Multi-Cloud", 28f, 38f, titlePaint)
             canvas.drawText("Governanca, SLA Comparativo (OCI / AWS / GCP) e Trilha de Auditoria", 28f, 58f, subPaint)
 
             val bodyBg = Paint().apply { color = Color.parseColor("#F8FAFC") }
@@ -461,12 +461,12 @@ class PdfPrintModule(private val reactContext: ReactApplicationContext) : ReactC
                 strokeWidth = 0.8f
             }
             canvas.drawLine(28f, 795f, 567f, 795f, dividerPaint)
-            canvas.drawText("CloudWatch Dashboard - FATEC Sao Jose dos Campos (4o DSM) - Auditoria Multi-Cloud", 28f, 812f, footerPaint)
+            canvas.drawText("CloudPocket - FATEC Sao Jose dos Campos (4o DSM) - Auditoria Multi-Cloud", 28f, 812f, footerPaint)
             canvas.drawText("Formato A4 Executivo", 465f, 812f, footerPaint)
 
             document.finishPage(page)
 
-            val fileName = "CloudWatch_Auditoria_MultiCloud_${System.currentTimeMillis()}.pdf"
+            val fileName = "CloudPocket_Auditoria_MultiCloud_${System.currentTimeMillis()}.pdf"
             val outputFile = File(reactContext.cacheDir, fileName)
             FileOutputStream(outputFile).use { fos ->
                 document.writeTo(fos)

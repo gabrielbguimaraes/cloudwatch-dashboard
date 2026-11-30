@@ -158,7 +158,7 @@ export const ConnectCloudsIntroScreen: React.FC<{ navigation: any }> = ({ naviga
     <SafeAreaView style={styles.safeArea}>
       <ScrollView contentContainerStyle={styles.container}>
         <View style={styles.introHeader}>
-          <Text style={styles.kickerBadge}>{masterUser?.username || 'CLOUDWATCH'}</Text>
+          <Text style={styles.kickerBadge}>{masterUser?.username || 'CLOUDPOCKET'}</Text>
           <Text style={styles.screenTitle}>Conectar nuvem</Text>
         </View>
 
@@ -417,7 +417,7 @@ export const OciOnboardingScreen: React.FC<{ navigation: any }> = ({ navigation 
     if (!pairingSession?.command) return;
     try {
       await Share.share({
-        title: 'Comando OCI CloudWatch',
+        title: 'Comando OCI CloudPocket',
         message: pairingSession.command,
       });
     } catch {
@@ -430,7 +430,7 @@ export const OciOnboardingScreen: React.FC<{ navigation: any }> = ({ navigation 
     setIsSendingEmail(true);
 
     const targetEmail = masterUser?.email || '';
-    const subject = 'Comando de Conexão OCI - CloudWatch';
+    const subject = 'CloudPocket - Comando Cloud Shell';
     const bodyText = `Abra o OCI Cloud Shell no computador e cole o comando abaixo:\n\n${pairingSession.command}`;
 
     try {
@@ -459,7 +459,7 @@ export const OciOnboardingScreen: React.FC<{ navigation: any }> = ({ navigation 
     } catch {
       try {
         await Share.share({
-          title: 'Comando OCI CloudWatch',
+          title: 'CloudPocket - Comando Cloud Shell',
           message: pairingSession.command,
         });
       } catch {
@@ -701,7 +701,7 @@ export const OciOnboardingScreen: React.FC<{ navigation: any }> = ({ navigation 
                   ) : (
                     <>
                       <MailSendIcon size={14} color="#93C5FD" />
-                      <Text style={styles.emailActionBtnText}>Enviar por E-mail</Text>
+                      <Text style={styles.emailActionBtnText}>Enviar por e-mail</Text>
                     </>
                   )}
                 </TouchableOpacity>

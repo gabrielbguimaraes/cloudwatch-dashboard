@@ -49,6 +49,7 @@ const awsService = require('./awsService');
 const gcpService = require('./gcpService');
 const { dispatchAlertPushIfConfigured } = require('./fcmDispatcher');
 const totpService = require('./totpService');
+const dockerhubService = require('./dockerhubService');
 
 const app = express();
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -318,9 +319,41 @@ const registerSchema = z.object({
     .email('Informe um endereço de e-mail válido.')
     .max(255, 'E-mail excede o tamanho máximo.'),
   password: z
-    .string({ required_error: 'Senha é obrigatória.' })
+    .string()
     .min(6, 'A senha deve conter no mínimo 6 caracteres.')
-    .max(128, 'A senha deve conter no máximo 128 caracteres.'),
+    .max(128, 'A senha deve conter no máximo 128 caracteres.')
+    .optional(),
+});
+
+const registerPasswordlessSchema = z.object({
+  username: z
+    .string({ required_error: 'Nome de usuário é obrigatório.' })
+    .trim()
+    .min(3, 'O nome de usuário deve ter pelo menos 3 caracteres.')
+    .max(64, 'O nome de usuário deve ter no máximo 64 caracteres.')
+    .regex(
+      /^[a-zA-Z0-9._-]+$/,
+      'O nome de usuário pode conter apenas letras, números, ponto, hífen e sublinhado.'
+    ),
+  email: z
+    .string({ required_error: 'E-mail é obrigatório.' })
+    .trim()
+    .toLowerCase()
+    .email('Informe um endereço de e-mail válido.')
+    .max(255, 'E-mail excede o tamanho máximo.'),
+  deviceId: z.string().trim().min(6).max(128),
+  deviceName: z.string().trim().max(128).optional(),
+});
+
+const recoveryRequestSchema = z.object({
+  identifier: z.string().trim().min(1, 'Informe usuário ou e-mail.').max(255),
+});
+
+const recoveryConfirmSchema = z.object({
+  identifier: z.string().trim().min(1, 'Informe usuário ou e-mail.').max(255),
+  code: z.string().trim().min(6, 'Informe o código de recuperação.').max(32),
+  deviceId: z.string().trim().min(6).max(128),
+  deviceName: z.string().trim().max(128).optional(),
 });
 
 const loginSchema = z.object({
@@ -459,9 +492,12 @@ app.use('/api', (req, res, next) => {
   const publicApiRoutes = [
     { method: 'GET', regex: /^\/health\/?$/ },
     { method: 'POST', regex: /^\/auth\/register\/?$/ },
+    { method: 'POST', regex: /^\/auth\/register-passwordless\/?$/ },
     { method: 'POST', regex: /^\/auth\/login\/?$/ },
     { method: 'POST', regex: /^\/auth\/refresh\/?$/ },
     { method: 'POST', regex: /^\/auth\/logout\/?$/ },
+    { method: 'POST', regex: /^\/auth\/recovery\/request\/?$/ },
+    { method: 'POST', regex: /^\/auth\/recovery\/confirm\/?$/ },
     { method: 'POST', regex: /^\/auth\/passwordless\/challenge\/?$/ },
     { method: 'POST', regex: /^\/auth\/passwordless\/verify\/?$/ },
     { method: 'POST', regex: /^\/auth\/2fa\/validate-login\/?$/ },
@@ -655,6 +691,15 @@ async function initDatabase() {
         created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
       );
       CREATE INDEX IF NOT EXISTS idx_auth_challenges_user_device ON auth_challenges(user_id, device_id);
+
+      CREATE TABLE IF NOT EXISTS dockerhub_accounts (
+        id VARCHAR(64) PRIMARY KEY,
+        user_id VARCHAR(64) UNIQUE NOT NULL REFERENCES master_users(id) ON DELETE CASCADE,
+        username VARCHAR(128) NOT NULL,
+        encrypted_secret TEXT NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
     `);
 
     console.log('[PostgreSQL] Schema sincronizado com sucesso (Sprints 1, 2 e 3 + Passwordless/2FA).');
@@ -754,7 +799,8 @@ app.post('/api/auth/register', authRateLimiter, async (req, res) => {
     }
 
     const userId = `usr-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
-    const passwordHash = await bcrypt.hash(password, 10);
+    const rawPass = password || crypto.randomBytes(32).toString('hex');
+    const passwordHash = await bcrypt.hash(rawPass, 10);
 
     const insertRes = await pool.query(
       `INSERT INTO master_users (id, username, email, password_hash, role, created_at, last_login)
@@ -785,6 +831,297 @@ app.post('/api/auth/register', authRateLimiter, async (req, res) => {
     return res.status(500).json({
       success: false,
       error: 'Falha interna ao registrar conta de usuário.',
+    });
+  }
+});
+
+app.post('/api/auth/register-passwordless', authRateLimiter, async (req, res) => {
+  const parsed = registerPasswordlessSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      code: 'VALIDATION_ERROR',
+      error: formatZodError(parsed.error),
+    });
+  }
+
+  const { username, email, deviceId, deviceName } = parsed.data;
+  const safeDeviceName = deviceName || 'Android Biometric Device';
+
+  try {
+    const existing = await pool.query(
+      `SELECT id, username, email
+       FROM master_users
+       WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($2)
+       LIMIT 1;`,
+      [username, email]
+    );
+
+    if (existing.rows.length > 0) {
+      const conflictRow = existing.rows[0];
+      const isUsernameConflict = conflictRow.username.toLowerCase() === username.toLowerCase();
+      return res.status(409).json({
+        success: false,
+        code: 'USER_ALREADY_EXISTS',
+        error: isUsernameConflict
+          ? 'Este nome de usuário já está em uso.'
+          : 'Este endereço de e-mail já está cadastrado.',
+      });
+    }
+
+    const userId = `usr-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+    const unusableRandomHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+
+    const insertRes = await pool.query(
+      `INSERT INTO master_users (id, username, email, password_hash, role, passwordless_enabled, created_at, last_login)
+       VALUES ($1, $2, $3, $4, 'USER', TRUE, NOW(), NOW())
+       RETURNING id, username, email, role, created_at;`,
+      [userId, username, email, unusableRandomHash]
+    );
+
+    const user = insertRes.rows[0];
+    const deviceSecret = crypto.randomBytes(32).toString('hex');
+    const encryptedSecret = encryptCredentials({ secret: deviceSecret });
+    const recordId = `bio-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+
+    await pool.query(
+      `INSERT INTO biometric_devices (id, user_id, device_id, device_name, device_secret_encrypted, created_at, last_used_at)
+       VALUES ($1, $2, $3, $4, $5, NOW(), NOW());`,
+      [recordId, user.id, deviceId, safeDeviceName, encryptedSecret]
+    );
+
+    await recordAuditLog({
+      userId: user.id,
+      provider: 'AUTH',
+      instanceId: deviceId,
+      instanceName: safeDeviceName,
+      action: 'REGISTER_PASSWORDLESS',
+      status: 'SUCCESS',
+      details: `Conta sem senha criada com biometria para ${username}.`,
+      traceId: req.traceId,
+    });
+
+    const tokens = await issueTokenPair(user);
+
+    return res.status(201).json({
+      success: true,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresIn: tokens.expiresIn,
+      user: serializeUser(user),
+      deviceId,
+      deviceSecret,
+    });
+  } catch (err) {
+    if (err && err.code === '23505') {
+      return res.status(409).json({
+        success: false,
+        code: 'USER_ALREADY_EXISTS',
+        error: 'Nome de usuário ou e-mail já cadastrado.',
+      });
+    }
+    console.error('[BFF Auth] Erro em /api/auth/register-passwordless:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha interna ao registrar conta biometrica.',
+    });
+  }
+});
+
+app.post('/api/auth/recovery/request', authRateLimiter, async (req, res) => {
+  const parsed = recoveryRequestSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      code: 'VALIDATION_ERROR',
+      error: formatZodError(parsed.error),
+    });
+  }
+
+  const { identifier } = parsed.data;
+  try {
+    const userRes = await pool.query(
+      `SELECT id, username, email
+       FROM master_users
+       WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($1)
+       LIMIT 1;`,
+      [identifier]
+    );
+
+    if (userRes.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        code: 'ACCOUNT_NOT_FOUND',
+        error: 'Nenhuma conta encontrada para este usuario ou e-mail.',
+      });
+    }
+
+    const user = userRes.rows[0];
+    const code = String(crypto.randomInt(100000, 1000000));
+    const codeHash = hashTokenSha256(code);
+    const challengeId = `rec-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+    await pool.query(
+      `INSERT INTO auth_challenges (id, user_id, device_id, nonce, used, expires_at, created_at)
+       VALUES ($1, $2, 'RECOVERY_CODE', $3, FALSE, $4, NOW());`,
+      [challengeId, user.id, codeHash, expiresAt]
+    );
+
+    return res.json({
+      success: true,
+      deliveryHint: 'Codigo de recuperacao gerado (valido por 10 minutos).',
+      recoveryCode: code,
+      devCode: code,
+      expiresInSeconds: 600,
+    });
+  } catch (err) {
+    console.error('[BFF Recovery] Erro em /request:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao gerar codigo de recuperacao.',
+    });
+  }
+});
+
+app.post('/api/auth/recovery/confirm', authRateLimiter, async (req, res) => {
+  const parsed = recoveryConfirmSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      code: 'VALIDATION_ERROR',
+      error: formatZodError(parsed.error),
+    });
+  }
+
+  const { identifier, code, deviceId, deviceName } = parsed.data;
+  const cleanCode = code.trim();
+  const safeDeviceName = deviceName || 'Android Biometric Device';
+
+  try {
+    const userRes = await pool.query(
+      `SELECT id, username, email, role, created_at, totp_backup_codes_hash
+       FROM master_users
+       WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($1)
+       LIMIT 1;`,
+      [identifier]
+    );
+
+    if (userRes.rows.length === 0) {
+      return res.status(401).json({
+        success: false,
+        code: 'INVALID_RECOVERY_CODE',
+        error: 'Codigo de recuperacao invalido ou expirado.',
+      });
+    }
+
+    const user = userRes.rows[0];
+    const chalRes = await pool.query(
+      `SELECT id, nonce, expires_at, used
+       FROM auth_challenges
+       WHERE user_id = $1 AND device_id = 'RECOVERY_CODE' AND used = FALSE
+       ORDER BY created_at DESC
+       LIMIT 5;`,
+      [user.id]
+    );
+
+    const incomingHashBuf = Buffer.from(hashTokenSha256(cleanCode), 'utf8');
+    let matchedChallengeId = null;
+
+    for (const row of chalRes.rows) {
+      if (row.used || new Date(row.expires_at).getTime() <= Date.now()) continue;
+      const storedBuf = Buffer.from(String(row.nonce || ''), 'utf8');
+      if (
+        storedBuf.length === incomingHashBuf.length &&
+        crypto.timingSafeEqual(storedBuf, incomingHashBuf)
+      ) {
+        matchedChallengeId = row.id;
+        break;
+      }
+    }
+
+    let usedBackupCode = false;
+    if (!matchedChallengeId) {
+      const backupHashes = parseStoredBackupHashes(user.totp_backup_codes_hash);
+      const backupCheck = totpService.verifyAndConsumeBackupCode(backupHashes, cleanCode);
+      if (backupCheck.matched) {
+        usedBackupCode = true;
+        await pool.query(
+          'UPDATE master_users SET totp_backup_codes_hash = $1 WHERE id = $2;',
+          [JSON.stringify(backupCheck.remainingHashes), user.id]
+        );
+      }
+    }
+
+    if (!matchedChallengeId && !usedBackupCode) {
+      return res.status(401).json({
+        success: false,
+        code: 'INVALID_RECOVERY_CODE',
+        error: 'Codigo de recuperacao invalido ou expirado.',
+      });
+    }
+
+    if (matchedChallengeId) {
+      await pool.query('UPDATE auth_challenges SET used = TRUE WHERE id = $1;', [matchedChallengeId]);
+    }
+
+    const deviceSecret = crypto.randomBytes(32).toString('hex');
+    const encryptedSecret = encryptCredentials({ secret: deviceSecret });
+
+    const existingDev = await pool.query(
+      'SELECT id FROM biometric_devices WHERE user_id = $1 AND device_id = $2 LIMIT 1;',
+      [user.id, deviceId]
+    );
+
+    if (existingDev.rows.length > 0) {
+      await pool.query(
+        `UPDATE biometric_devices
+         SET device_name = $1, device_secret_encrypted = $2, last_used_at = NOW()
+         WHERE id = $3 AND user_id = $4;`,
+        [safeDeviceName, encryptedSecret, existingDev.rows[0].id, user.id]
+      );
+    } else {
+      const recordId = `bio-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+      await pool.query(
+        `INSERT INTO biometric_devices (id, user_id, device_id, device_name, device_secret_encrypted, created_at, last_used_at)
+         VALUES ($1, $2, $3, $4, $5, NOW(), NOW());`,
+        [recordId, user.id, deviceId, safeDeviceName, encryptedSecret]
+      );
+    }
+
+    await pool.query(
+      'UPDATE master_users SET passwordless_enabled = TRUE, last_login = NOW() WHERE id = $1;',
+      [user.id]
+    );
+
+    await recordAuditLog({
+      userId: user.id,
+      provider: 'AUTH',
+      instanceId: deviceId,
+      instanceName: safeDeviceName,
+      action: 'ACCOUNT_RECOVERY',
+      status: 'SUCCESS',
+      details: `Acesso recuperado e biometria reativada no dispositivo (${safeDeviceName}).`,
+      traceId: req.traceId,
+    });
+
+    const tokens = await issueTokenPair(user);
+
+    return res.json({
+      success: true,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresIn: tokens.expiresIn,
+      user: serializeUser(user),
+      deviceId,
+      deviceSecret,
+      usedBackupCode,
+    });
+  } catch (err) {
+    console.error('[BFF Recovery] Erro em /confirm:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao confirmar recuperacao de acesso.',
     });
   }
 });
@@ -1495,7 +1832,7 @@ app.post('/api/auth/2fa/setup', requireAuth, async (req, res) => {
     const user = userRes.rows[0];
     const accountName = user.username || user.email || 'user';
     const secret = totpService.generateTotpSecret();
-    const otpauthUrl = totpService.buildOtpAuthUri(accountName, secret, 'CloudWatch');
+    const otpauthUrl = totpService.buildOtpAuthUri(accountName, secret, 'CloudPocket');
     const encryptedSecret = encryptCredentials({ secret });
 
     await pool.query(
@@ -1510,7 +1847,7 @@ app.post('/api/auth/2fa/setup', requireAuth, async (req, res) => {
       secret,
       otpauthUrl,
       accountName,
-      issuer: 'CloudWatch',
+      issuer: 'CloudPocket',
     });
   } catch (err) {
     console.error('[BFF 2FA] Erro em /setup:', err.message);
@@ -5142,6 +5479,320 @@ app.post('/api/audit/export-event', requireAuth, async (req, res) => {
     traceId: req.traceId,
     auditLogId: row ? row.id : null,
   });
+});
+
+// ============================================================================
+// 14B. DOCKER HUB API v2 & FINOPS MULTI-CLOUD COST ESTIMATE (CLOUPOCKET)
+// ============================================================================
+app.get('/api/dockerhub/status', requireAuth, async (req, res) => {
+  try {
+    const status = await dockerhubService.getDockerHubStatus(req.user.id);
+    return res.json({ success: true, ...status });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      success: false,
+      error: err.message || 'Falha ao consultar status do Docker Hub.',
+    });
+  }
+});
+
+app.post('/api/dockerhub/connect', requireAuth, async (req, res) => {
+  const { username, secret, password } = req.body || {};
+  try {
+    const result = await dockerhubService.connectDockerHubAccount(
+      req.user.id,
+      username,
+      secret || password
+    );
+    await recordAuditLog({
+      userId: req.user.id,
+      provider: 'AUTH',
+      instanceId: 'dockerhub',
+      instanceName: result.username,
+      action: 'CONNECT_DOCKERHUB',
+      status: 'SUCCESS',
+      details: `Conta Docker Hub @${result.username} conectada (${result.authMode}).`,
+      traceId: req.traceId,
+    });
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return res.status(err.statusCode || 401).json({
+      success: false,
+      code: err.code || 'DOCKERHUB_CONNECT_FAILED',
+      error: err.message || 'Falha ao autenticar no Docker Hub.',
+    });
+  }
+});
+
+app.delete('/api/dockerhub/disconnect', requireAuth, async (req, res) => {
+  try {
+    await dockerhubService.disconnectDockerHubAccount(req.user.id);
+    return res.json({ success: true, connected: false });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err.message || 'Falha ao desconectar Docker Hub.',
+    });
+  }
+});
+
+app.get('/api/dockerhub/repositories', requireAuth, async (req, res) => {
+  try {
+    const result = await dockerhubService.listRepositories(req.user.id, '');
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return res.status(err.statusCode || 502).json({
+      success: false,
+      code: err.code || 'DOCKERHUB_REPO_LIST_FAILED',
+      error: err.message || 'Falha ao listar repositorios Docker Hub.',
+      repositories: [],
+    });
+  }
+});
+
+app.get('/api/dockerhub/repositories/:username', requireAuth, async (req, res) => {
+  try {
+    const result = await dockerhubService.listRepositories(req.user.id, req.params.username);
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return res.status(err.statusCode || 502).json({
+      success: false,
+      code: err.code || 'DOCKERHUB_REPO_LIST_FAILED',
+      error: err.message || 'Falha ao listar repositorios Docker Hub.',
+      repositories: [],
+    });
+  }
+});
+
+app.post('/api/dockerhub/repositories', requireAuth, async (req, res) => {
+  try {
+    const repo = await dockerhubService.createRepository(req.user.id, req.body || {});
+    return res.status(201).json({ success: true, repository: repo });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({
+      success: false,
+      code: err.code || 'DOCKERHUB_CREATE_REPO_FAILED',
+      error: err.message || 'Falha ao criar repositorio Docker Hub.',
+    });
+  }
+});
+
+app.get('/api/dockerhub/repositories/:namespace/:repo/tags', requireAuth, async (req, res) => {
+  try {
+    const result = await dockerhubService.listRepositoryTags(
+      req.user.id,
+      req.params.namespace,
+      req.params.repo
+    );
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return res.status(err.statusCode || 502).json({
+      success: false,
+      code: err.code || 'DOCKERHUB_TAGS_FAILED',
+      error: err.message || 'Falha ao listar tags do repositorio.',
+      tags: [],
+    });
+  }
+});
+
+app.delete('/api/dockerhub/repositories/:namespace/:repo/tags/:tag', requireAuth, async (req, res) => {
+  try {
+    const result = await dockerhubService.deleteRepositoryTag(
+      req.user.id,
+      req.params.namespace,
+      req.params.repo,
+      req.params.tag
+    );
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({
+      success: false,
+      code: err.code || 'DOCKERHUB_DELETE_TAG_FAILED',
+      error: err.message || 'Falha ao excluir tag no Docker Hub.',
+    });
+  }
+});
+
+app.get('/api/dockerhub/access-tokens', requireAuth, async (req, res) => {
+  try {
+    const result = await dockerhubService.listAccessTokens(req.user.id);
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return res.status(err.statusCode || 502).json({
+      success: false,
+      code: err.code || 'DOCKERHUB_PAT_FAILED',
+      error: err.message || 'Falha ao listar chaves do Docker Hub.',
+      tokens: [],
+    });
+  }
+});
+
+app.post('/api/dockerhub/access-tokens', requireAuth, async (req, res) => {
+  try {
+    const token = await dockerhubService.createAccessToken(req.user.id, req.body || {});
+    return res.status(201).json({ success: true, token });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({
+      success: false,
+      code: err.code || 'DOCKERHUB_PAT_CREATE_FAILED',
+      error: err.message || 'Falha ao criar chave de acesso no Docker Hub.',
+    });
+  }
+});
+
+app.patch('/api/dockerhub/access-tokens/:uuid', requireAuth, async (req, res) => {
+  try {
+    const token = await dockerhubService.updateAccessToken(
+      req.user.id,
+      req.params.uuid,
+      req.body || {}
+    );
+    return res.json({ success: true, token });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({
+      success: false,
+      code: err.code || 'DOCKERHUB_PAT_UPDATE_FAILED',
+      error: err.message || 'Falha ao atualizar chave Docker Hub.',
+    });
+  }
+});
+
+app.delete('/api/dockerhub/access-tokens/:uuid', requireAuth, async (req, res) => {
+  try {
+    const result = await dockerhubService.deleteAccessToken(req.user.id, req.params.uuid);
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({
+      success: false,
+      code: err.code || 'DOCKERHUB_PAT_DELETE_FAILED',
+      error: err.message || 'Falha ao revogar chave Docker Hub.',
+    });
+  }
+});
+
+function estimateInstanceMonthlyCost(inst) {
+  const HOURS_PER_MONTH = 730;
+  const provider = String(inst.provider || 'OCI').toUpperCase();
+  const shape = String(inst.shape || '').trim();
+  const shapeLower = shape.toLowerCase();
+  const region = String(inst.region || '').trim().toLowerCase();
+  const state = String(inst.lifecycleState || inst.state || 'RUNNING').toUpperCase();
+  const ocpus = Number(inst.ocpus || 1);
+  const memoryGb = Number(inst.memoryGb || 1);
+
+  if (state === 'STOPPED' || state === 'TERMINATED') {
+    return { monthlyUsd: 0, tier: 'Stopped', freeTier: true };
+  }
+
+  if (provider === 'OCI') {
+    if (shape === 'VM.Standard.E2.1.Micro') {
+      return { monthlyUsd: 0, tier: 'Always Free', freeTier: true };
+    }
+    if (shape === 'VM.Standard.A1.Flex') {
+      if (ocpus <= 4 && memoryGb <= 24) {
+        return { monthlyUsd: 0, tier: 'Always Free', freeTier: true };
+      }
+      const extraOcpu = Math.max(0, ocpus - 4) * 0.01;
+      const extraRam = Math.max(0, memoryGb - 24) * 0.0015;
+      return {
+        monthlyUsd: Number(((extraOcpu + extraRam) * HOURS_PER_MONTH).toFixed(2)),
+        tier: 'Flex Paid',
+        freeTier: false,
+      };
+    }
+    const hourly = Math.max(1, ocpus) * 0.025 + Math.max(1, memoryGb) * 0.0015;
+    return { monthlyUsd: Number((hourly * HOURS_PER_MONTH).toFixed(2)), tier: 'On-Demand', freeTier: false };
+  }
+
+  if (provider === 'GCP') {
+    if (
+      shapeLower === 'e2-micro' &&
+      (region.startsWith('us-central1') || region.startsWith('us-east1') || region.startsWith('us-west1'))
+    ) {
+      return { monthlyUsd: 0, tier: 'Always Free', freeTier: true };
+    }
+    const gcpHourlyMap = {
+      'e2-micro': 0.0084,
+      'e2-small': 0.0168,
+      'e2-medium': 0.0335,
+      'e2-standard-2': 0.067,
+      'n1-standard-1': 0.0475,
+    };
+    const rate = gcpHourlyMap[shapeLower] || 0.0335;
+    return { monthlyUsd: Number((rate * HOURS_PER_MONTH).toFixed(2)), tier: 'On-Demand', freeTier: false };
+  }
+
+  if (provider === 'AWS') {
+    const awsHourlyMap = {
+      't2.micro': 0.0104,
+      't3.micro': 0.0104,
+      't4g.micro': 0.0084,
+      't3.small': 0.0208,
+      't3.medium': 0.0416,
+      't3.large': 0.0832,
+    };
+    const rate = awsHourlyMap[shapeLower] || 0.0208;
+    return { monthlyUsd: Number((rate * HOURS_PER_MONTH).toFixed(2)), tier: 'On-Demand', freeTier: false };
+  }
+
+  return { monthlyUsd: 0, tier: 'N/D', freeTier: true };
+}
+
+app.get('/api/finops/estimate', requireAuth, async (req, res) => {
+  try {
+    const instances = await collectAllMonitoredInstancesForUser(req.user.id);
+    const items = instances.map((inst) => {
+      const est = estimateInstanceMonthlyCost(inst);
+      return {
+        id: inst.ocid || inst.id,
+        name: inst.name || inst.displayName || inst.id,
+        provider: String(inst.provider || 'OCI').toUpperCase(),
+        shape: inst.shape || '-',
+        region: inst.region || '-',
+        lifecycleState: String(inst.lifecycleState || inst.state || 'RUNNING').toUpperCase(),
+        monthlyUsd: est.monthlyUsd,
+        tier: est.tier,
+        freeTier: est.freeTier,
+      };
+    });
+
+    const summarizeProvider = (prov) => {
+      const subset = items.filter((i) => i.provider === prov);
+      const total = Number(subset.reduce((acc, i) => acc + i.monthlyUsd, 0).toFixed(2));
+      const allFree = subset.length > 0 && subset.every((i) => i.freeTier);
+      return {
+        provider: prov,
+        instanceCount: subset.length,
+        monthlyUsd: total,
+        freeTier: allFree,
+        tierLabel:
+          subset.length === 0 ? 'Sem recursos' : allFree && total === 0 ? 'Free Tier' : 'Estimado',
+      };
+    };
+
+    const providers = {
+      OCI: summarizeProvider('OCI'),
+      AWS: summarizeProvider('AWS'),
+      GCP: summarizeProvider('GCP'),
+    };
+    const totalMonthlyUsd = Number(
+      (providers.OCI.monthlyUsd + providers.AWS.monthlyUsd + providers.GCP.monthlyUsd).toFixed(2)
+    );
+
+    return res.json({
+      success: true,
+      currency: 'USD',
+      hoursPerMonth: 730,
+      totalMonthlyUsd,
+      providers,
+      items,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: err.message || 'Falha ao calcular estimativa FinOps.',
+    });
+  }
 });
 
 // ============================================================================

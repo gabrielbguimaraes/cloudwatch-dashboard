@@ -47,6 +47,7 @@ function createInMemoryPgPool() {
     device_tokens: [],
     biometric_devices: [],
     auth_challenges: [],
+    dockerhub_accounts: [],
   };
   let autoIdSeq = 1;
 
@@ -117,7 +118,7 @@ function createInMemoryPgPool() {
         totp_secret_encrypted: null,
         totp_enabled: false,
         totp_backup_codes_hash: null,
-        passwordless_enabled: false,
+        passwordless_enabled: sql.includes("'USER', TRUE"),
         created_at: new Date(),
         last_login: new Date(),
       };
@@ -129,7 +130,7 @@ function createInMemoryPgPool() {
       return { rows: [], rowCount: 1 };
     }
 
-    if (sql.startsWith('UPDATE master_users SET passwordless_enabled = TRUE WHERE id = $1')) {
+    if (sql.startsWith('UPDATE master_users SET passwordless_enabled = TRUE')) {
       const u = tables.master_users.find((r) => r.id === params[0]);
       if (u) u.passwordless_enabled = true;
       return { rows: [], rowCount: u ? 1 : 0 };
@@ -230,7 +231,12 @@ function createInMemoryPgPool() {
 
     // auth_challenges
     if (sql.startsWith('INSERT INTO auth_challenges')) {
-      const [id, user_id, device_id, nonce, expires_at] = params;
+      const isRecoveryLiteral = sql.includes("'RECOVERY_CODE'");
+      const id = params[0];
+      const user_id = params[1];
+      const device_id = isRecoveryLiteral ? 'RECOVERY_CODE' : params[2];
+      const nonce = isRecoveryLiteral ? params[2] : params[3];
+      const expires_at = isRecoveryLiteral ? params[3] : params[4];
       const row = {
         id,
         user_id,
@@ -242,6 +248,13 @@ function createInMemoryPgPool() {
       };
       tables.auth_challenges.push(row);
       return { rows: [row], rowCount: 1 };
+    }
+
+    if (sql.includes("device_id = 'RECOVERY_CODE'")) {
+      const list = tables.auth_challenges
+        .filter((c) => c.user_id === params[0] && c.device_id === 'RECOVERY_CODE' && !c.used)
+        .reverse();
+      return { rows: list, rowCount: list.length };
     }
 
     if (sql.includes('FROM auth_challenges WHERE id = $1 AND device_id = $2')) {
@@ -696,6 +709,43 @@ function createInMemoryPgPool() {
       const row = { id: autoIdSeq++, user_id, token, platform, updated_at: new Date() };
       tables.device_tokens.push(row);
       return { rows: [row], rowCount: 1 };
+    }
+
+    // dockerhub_accounts
+    if (sql.includes('FROM dockerhub_accounts WHERE user_id = $1')) {
+      const found = tables.dockerhub_accounts.find((d) => d.user_id === params[0]);
+      return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
+    }
+
+    if (sql.startsWith('INSERT INTO dockerhub_accounts')) {
+      const [id, user_id, username, encrypted_secret] = params;
+      const row = {
+        id,
+        user_id,
+        username,
+        encrypted_secret,
+        created_at: new Date(),
+        updated_at: new Date(),
+      };
+      tables.dockerhub_accounts.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+
+    if (sql.startsWith('UPDATE dockerhub_accounts SET username = $1')) {
+      const [username, encrypted_secret, user_id] = params;
+      const found = tables.dockerhub_accounts.find((d) => d.user_id === user_id);
+      if (found) {
+        found.username = username;
+        found.encrypted_secret = encrypted_secret;
+        found.updated_at = new Date();
+      }
+      return { rows: found ? [found] : [], rowCount: found ? 1 : 0 };
+    }
+
+    if (sql.startsWith('DELETE FROM dockerhub_accounts WHERE user_id = $1')) {
+      const before = tables.dockerhub_accounts.length;
+      tables.dockerhub_accounts = tables.dockerhub_accounts.filter((d) => d.user_id !== params[0]);
+      return { rows: [], rowCount: before - tables.dockerhub_accounts.length };
     }
 
     return { rows: [], rowCount: 0 };
@@ -1494,8 +1544,8 @@ async function runTests() {
     });
     assert.strictEqual(setup2faRes.status, 200);
     const setup2faJson = await setup2faRes.json();
-    assert.ok(setup2faJson.secret && setup2faJson.otpauthUrl.startsWith('otpauth://totp/CloudWatch:'));
-    assert.strictEqual(setup2faJson.issuer, 'CloudWatch');
+    assert.ok(setup2faJson.secret && setup2faJson.otpauthUrl.startsWith('otpauth://totp/CloudPocket:'));
+    assert.strictEqual(setup2faJson.issuer, 'CloudPocket');
     assert.ok(setup2faJson.accountName);
     assert.strictEqual(setup2faJson.qrCodeDataUrl, undefined, 'Setup 2FA nao deve retornar qrCodeDataUrl');
 
@@ -1585,6 +1635,143 @@ async function runTests() {
     });
     assert.strictEqual(revokeDevRes.status, 200);
     console.log('  ✓ 2FA TOTP (QR Code + Backup Codes uso unico + Bloqueio tempToken + Disable/Revoke) aprovados.');
+
+    // 10. CloudPocket Sprint 3 Final: Cadastro 100% No-Password + Recuperacao + FinOps + Docker Hub + Filtro GCP
+    console.log('\n10. Verificando Cadastro No-Password, Recuperacao de Acesso, FinOps, Docker Hub e Filtro GCP:');
+    const npSuffix = crypto.randomBytes(3).toString('hex');
+    const npUser = `nopass_${npSuffix}`;
+    const npDeviceId = `cp-dev-${npSuffix}`;
+    const npRegRes = await fetch(`${baseUrl}/api/auth/register-passwordless`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: npUser,
+        email: `${npUser}@cloudpocket.test`,
+        deviceId: npDeviceId,
+        deviceName: 'Pixel Test Device',
+      }),
+    });
+    assert.strictEqual(npRegRes.status, 201, 'POST /api/auth/register-passwordless deve retornar 201');
+    const npRegJson = await npRegRes.json();
+    assert.ok(npRegJson.accessToken && npRegJson.refreshToken && npRegJson.deviceSecret);
+
+    // Recuperacao de acesso em 2 etapas + bloqueio de reuso do codigo
+    const recReqRes = await fetch(`${baseUrl}/api/auth/recovery/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: npUser }),
+    });
+    assert.strictEqual(recReqRes.status, 200, 'POST /api/auth/recovery/request deve retornar 200');
+    const recReqJson = await recReqRes.json();
+    assert.ok(/^\d{6}$/.test(String(recReqJson.recoveryCode || '')), 'Codigo de recuperacao deve ter 6 digitos');
+
+    const newDeviceId = `cp-rec-${npSuffix}`;
+    const recConfirmRes = await fetch(`${baseUrl}/api/auth/recovery/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        identifier: npUser,
+        code: recReqJson.recoveryCode,
+        deviceId: newDeviceId,
+        deviceName: 'Novo Aparelho Recuperado',
+      }),
+    });
+    assert.strictEqual(recConfirmRes.status, 200, 'POST /api/auth/recovery/confirm deve retornar 200');
+    const recConfirmJson = await recConfirmRes.json();
+    assert.ok(recConfirmJson.accessToken && recConfirmJson.deviceSecret);
+
+    const recReuseRes = await fetch(`${baseUrl}/api/auth/recovery/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        identifier: npUser,
+        code: recReqJson.recoveryCode,
+        deviceId: newDeviceId,
+      }),
+    });
+    assert.strictEqual(recReuseRes.status, 401, 'Reuso de codigo de recuperacao deve ser bloqueado com 401');
+
+    // FinOps & Docker Hub status
+    const finopsRes = await fetch(`${baseUrl}/api/finops/estimate`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.strictEqual(finopsRes.status, 200, 'GET /api/finops/estimate deve retornar 200');
+    const finopsJson = await finopsRes.json();
+    assert.strictEqual(finopsJson.currency, 'USD');
+    assert.ok(typeof finopsJson.totalMonthlyUsd === 'number' && finopsJson.providers.OCI && finopsJson.providers.AWS && finopsJson.providers.GCP);
+
+    const dhStatusRes = await fetch(`${baseUrl}/api/dockerhub/status`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.strictEqual(dhStatusRes.status, 200, 'GET /api/dockerhub/status deve retornar 200');
+    const dhStatusJson = await dhStatusRes.json();
+    assert.strictEqual(dhStatusJson.connected, false);
+
+    // Filtro GCP Cloud Monitoring (nao misturar metric.labels e resource.labels com OR)
+    let capturedMonitoringUrl = '';
+    gcpSvcMod._setGoogleAuthForTest(
+      class FakeMonitoringGoogleAuth {
+        async getClient() {
+          return {
+            async getAccessToken() {
+              return { token: 'fake-mon-token' };
+            },
+            async request({ url }) {
+              if (url.includes('monitoring.googleapis.com')) {
+                capturedMonitoringUrl = url;
+                return { data: { timeSeries: [] } };
+              }
+              return { data: { items: {} } };
+            },
+          };
+        }
+      }
+    );
+    try {
+      const saveGcpRes = await fetch(`${baseUrl}/api/gcp/connect`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          projectId: 'gen-lang-client-99999',
+          zone: 'southamerica-east1-b',
+          serviceAccountJson: fakeSaJson,
+        }),
+      });
+      assert.strictEqual(saveGcpRes.status, 200);
+
+      const gcpMetricsRes = await fetch(`${baseUrl}/api/gcp/metrics/123456789012`, {
+        headers: { Authorization: `Bearer ${tokenA}` },
+      });
+      assert.strictEqual(gcpMetricsRes.status, 200);
+      const decodedUrl = decodeURIComponent(capturedMonitoringUrl);
+      assert.ok(
+        decodedUrl.includes('resource.type = "gce_instance"') &&
+          decodedUrl.includes('resource.labels.instance_id = "123456789012"') &&
+          !decodedUrl.includes(' OR '),
+        'Filtro GCP numeric ID deve usar apenas resource.labels.instance_id sem OR misto'
+      );
+
+      await fetch(`${baseUrl}/api/gcp/metrics/vm-web-prod`, {
+        headers: { Authorization: `Bearer ${tokenA}` },
+      });
+      const decodedNameUrl = decodeURIComponent(capturedMonitoringUrl);
+      assert.ok(
+        decodedNameUrl.includes('metric.labels.instance_name = "vm-web-prod"') &&
+          !decodedNameUrl.includes(' OR '),
+        'Filtro GCP name deve usar apenas metric.labels.instance_name sem OR misto'
+      );
+
+      await fetch(`${baseUrl}/api/accounts/provider/GCP`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${tokenA}` },
+      });
+    } finally {
+      gcpSvcMod._setGoogleAuthForTest(null);
+    }
+    console.log('  ✓ Register No-Password, Recovery 2-passos, FinOps, Docker Hub Status e Filtro GCP aprovados.');
 
     console.log('\n==============================================================');
     console.log('TODOS OS TESTES DE SEGURANCA, MULTI-CLOUD E SPRINT 3 PASSARAM!');

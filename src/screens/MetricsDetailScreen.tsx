@@ -41,6 +41,7 @@ import {
 } from '../components/common/AppIcons';
 import { SerialConsoleModal } from '../components/SerialConsoleModal';
 import { OperationalControlsBar } from '../components/OperationalControlsBar';
+import { DockerHubCard } from '../components/DockerHubCard';
 import { Toast } from '../components/common/Toast';
 import { CLOUD_PALETTES } from '../theme/tokens';
 import { SLA_CRITICAL_THRESHOLD } from '../config/env';
@@ -1125,6 +1126,9 @@ export const MetricsDetailScreen: React.FC<{ navigation: any; route?: any }> = (
             </View>
           </View>
         )}
+
+        {/* Docker Hub (Repositorios, Tags & Chaves PAT) */}
+        <DockerHubCard compact onShowToast={(msg) => setToastMessage(msg)} />
 
         {/* Logs */}
         <View style={styles.logsSection}>

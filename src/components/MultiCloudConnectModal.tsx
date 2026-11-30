@@ -16,9 +16,11 @@ import {
   Platform,
   NativeModules,
   Share,
+  Linking,
 } from 'react-native';
+import { useAuth } from '../context/AuthContext';
 import { CloudLogo } from './common/CloudLogo';
-import { CopyIcon, ShareIcon } from './common/AppIcons';
+import { CopyIcon, MailSendIcon, ShareIcon } from './common/AppIcons';
 import { NEUTRAL_THEME } from '../theme/tokens';
 import {
   telemetryRepository,
@@ -45,6 +47,7 @@ export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
   onConnect,
   onPairedSuccess,
 }) => {
+  const { masterUser } = useAuth();
   const [pairingSession, setPairingSession] = useState<OciPairingSessionPayload | null>(null);
   const [pairingStatus, setPairingStatus] = useState<OciPairingStatusPayload | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
@@ -188,6 +191,20 @@ export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
     await Share.share({ message: pairingSession.command }).catch(() => {});
   };
 
+  const handleEmailCommand = async () => {
+    if (!pairingSession?.command) return;
+    const recipient = masterUser?.email || '';
+    const subject = 'CloudPocket - Comando Cloud Shell';
+    const mailtoUrl = `mailto:${encodeURIComponent(recipient)}?subject=${encodeURIComponent(
+      subject
+    )}&body=${encodeURIComponent(pairingSession.command)}`;
+    try {
+      await Linking.openURL(mailtoUrl);
+    } catch {
+      await Share.share({ message: pairingSession.command }).catch(() => {});
+    }
+  };
+
   const handleSubmitManual = async () => {
     setErrorMessage(null);
     if (isAws) {
@@ -318,11 +335,20 @@ export const MultiCloudConnectModal: React.FC<MultiCloudConnectModalProps> = ({
 
                   <TouchableOpacity
                     style={styles.shareBtn}
-                    onPress={handleShareCommand}
+                    onPress={handleEmailCommand}
                     activeOpacity={0.8}
                   >
+                    <MailSendIcon size={13} color="#93C5FD" />
+                    <Text style={styles.shareBtnText}>Enviar por e-mail</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.shareIconBtn}
+                    onPress={handleShareCommand}
+                    activeOpacity={0.8}
+                    accessibilityLabel="Compartilhar"
+                  >
                     <ShareIcon size={13} color="#E2E8F0" />
-                    <Text style={styles.shareBtnText}>Compartilhar</Text>
                   </TouchableOpacity>
                 </View>
 
@@ -550,6 +576,16 @@ const styles = StyleSheet.create({
     color: '#E2E8F0',
     fontSize: 12,
     fontWeight: '700',
+  },
+  shareIconBtn: {
+    backgroundColor: '#1E2634',
+    borderWidth: 1,
+    borderColor: '#334155',
+    borderRadius: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   pollRow: {
     flexDirection: 'row',

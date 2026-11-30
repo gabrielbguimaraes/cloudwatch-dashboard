@@ -69,7 +69,7 @@ function generateTotpSecret() {
 /**
  * Monta URI padrao otpauth:// compativel com apps autenticadores
  */
-function buildOtpAuthUri(username, secret, issuer = 'CloudWatch') {
+function buildOtpAuthUri(username, secret, issuer = 'CloudPocket') {
   const safeIssuer = encodeURIComponent(issuer);
   const safeUser = encodeURIComponent(String(username || 'user'));
   const cleanSecret = String(secret || '').trim().toUpperCase();

@@ -1,5 +1,5 @@
 /**
- * CloudWatch Mobile - Servico de Autenticacao, Passwordless e 2FA (TOTP) com o BFF
+ * CloudPocket - Servico de Autenticacao, Passwordless e 2FA (TOTP) com o BFF
  */
 
 import { API_BASE_URL } from '../config/env';
@@ -17,6 +17,19 @@ export interface AuthSuccessPayload {
   tempToken?: string;
   authMethod?: string;
   usedBackupCode?: boolean;
+}
+
+export interface PasswordlessAuthSuccessPayload extends AuthSuccessPayload {
+  deviceId?: string;
+  deviceSecret?: string;
+}
+
+export interface RecoveryRequestPayload {
+  success: boolean;
+  deliveryHint?: string;
+  recoveryCode?: string;
+  devCode?: string;
+  expiresInSeconds?: number;
 }
 
 export interface EnrolledBiometricDevice {
@@ -79,6 +92,88 @@ export const apiService = {
     };
   },
 
+  async registerPasswordless(params: {
+    username: string;
+    email: string;
+    deviceId: string;
+    deviceName: string;
+  }): Promise<ApiResponse<PasswordlessAuthSuccessPayload>> {
+    const res = await apiClient.post<PasswordlessAuthSuccessPayload>(
+      '/auth/register-passwordless',
+      params,
+      { skipAuth: true }
+    );
+
+    if (!res.ok || !res.data?.accessToken || !res.data?.refreshToken || !res.data?.user) {
+      return {
+        success: false,
+        status: res.status,
+        code: res.code,
+        isNetworkError: res.isNetworkError,
+        error: res.error || 'Nao foi possivel criar a conta sem senha no servidor.',
+      };
+    }
+
+    return {
+      success: true,
+      status: res.status,
+      data: res.data,
+    };
+  },
+
+  async requestAccountRecovery(identifier: string): Promise<ApiResponse<RecoveryRequestPayload>> {
+    const res = await apiClient.post<RecoveryRequestPayload>(
+      '/auth/recovery/request',
+      { identifier },
+      { skipAuth: true }
+    );
+
+    if (!res.ok || !res.data?.success) {
+      return {
+        success: false,
+        status: res.status,
+        code: res.code,
+        isNetworkError: res.isNetworkError,
+        error: res.error || 'Nao foi possivel gerar o codigo de recuperacao.',
+      };
+    }
+
+    return {
+      success: true,
+      status: res.status,
+      data: res.data,
+    };
+  },
+
+  async confirmAccountRecovery(params: {
+    identifier: string;
+    code: string;
+    deviceId: string;
+    deviceName: string;
+  }): Promise<ApiResponse<PasswordlessAuthSuccessPayload>> {
+    const res = await apiClient.post<PasswordlessAuthSuccessPayload>(
+      '/auth/recovery/confirm',
+      params,
+      { skipAuth: true }
+    );
+
+    if (!res.ok || !res.data?.accessToken || !res.data?.refreshToken || !res.data?.user) {
+      return {
+        success: false,
+        status: res.status,
+        code: res.code,
+        isNetworkError: res.isNetworkError,
+        error: res.error || 'Codigo de recuperacao invalido ou expirado.',
+      };
+    }
+
+    return {
+      success: true,
+      status: res.status,
+      data: res.data,
+    };
+  },
+
   async loginMaster(
     username: string,
     password: string
@@ -127,7 +222,7 @@ export const apiService = {
         status: res.status,
         code: res.code,
         isNetworkError: res.isNetworkError,
-        error: res.error || 'Sessao expirada. Faca login com sua senha.',
+        error: res.error || 'Sessao expirada. Utilize Recuperar acesso para vincular novamente.',
       };
     }
 
@@ -237,7 +332,7 @@ export const apiService = {
         success: false,
         status: res.status,
         code: res.code,
-        error: res.error || 'Dispositivo nao habilitado para login sem senha.',
+        error: res.error || 'Dispositivo nao habilitado para login biometrico.',
       };
     }
     return {

@@ -1,14 +1,12 @@
 import React, { useEffect, useRef } from 'react';
-import { View, StyleSheet, Animated, Platform } from 'react-native';
+import { View, Text, StyleSheet, Animated, Image } from 'react-native';
 import EncryptedStorage from 'react-native-encrypted-storage';
-import { AppImage } from '../components/common/AppImage';
 
 export const SplashScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
   const opacity = useRef(new Animated.Value(0)).current;
   const scale = useRef(new Animated.Value(0.9)).current;
 
   useEffect(() => {
-    // Executa animacao continua via Animated.parallel (fade-in 0 -> 1 e scale 0.9 -> 1.0 durante 1200ms)
     Animated.parallel([
       Animated.timing(opacity, {
         toValue: 1,
@@ -28,7 +26,7 @@ export const SplashScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
         } else {
           navigation.replace('Register');
         }
-      } catch (err) {
+      } catch {
         navigation.replace('Register');
       }
     });
@@ -37,12 +35,8 @@ export const SplashScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
   return (
     <View style={styles.container}>
       <Animated.View style={[styles.logoWrapper, { opacity, transform: [{ scale }] }]}>
-        <AppImage
-          source={require('../assets/logo.png')}
-          fallbackLabel="CW"
-          size={84}
-          isCircular={false}
-        />
+        <Image source={require('../assets/logo.png')} style={styles.logo} resizeMode="cover" />
+        <Text style={styles.brand}>CloudPocket</Text>
       </Animated.View>
     </View>
   );
@@ -51,12 +45,24 @@ export const SplashScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#0F1318',
+    backgroundColor: '#0B1120',
     alignItems: 'center',
     justifyContent: 'center',
   },
   logoWrapper: {
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 14,
+  },
+  logo: {
+    width: 96,
+    height: 96,
+    borderRadius: 24,
+  },
+  brand: {
+    color: '#F1F5F9',
+    fontSize: 22,
+    fontWeight: '800',
+    letterSpacing: -0.3,
   },
 });
